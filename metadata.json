@@ -1,0 +1,6 @@
+{
+  "name": "LumaCanvas",
+  "description": "Offline-first, touch-optimized open-source graphic design and photo editing studio for Android and web.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

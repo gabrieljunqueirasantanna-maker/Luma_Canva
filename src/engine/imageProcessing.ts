@@ -1,0 +1,692 @@
+import { ImageFilters } from '../types/studio';
+
+export function buildCssFilterString(f: ImageFilters): string {
+  const parts: string[] = [];
+  if (f.brightness !== 100) parts.push(`brightness(${f.brightness}%)`);
+  if (f.contrast !== 100) parts.push(`contrast(${f.contrast}%)`);
+  if (f.saturation !== 100) parts.push(`saturate(${f.saturation}%)`);
+  if (f.hue !== 0) parts.push(`hue-rotate(${f.hue}deg)`);
+  if (f.blur > 0) parts.push(`blur(${f.blur}px)`);
+  if (f.sepia > 0) parts.push(`sepia(${f.sepia}%)`);
+  if (f.grayscale > 0) parts.push(`grayscale(${f.grayscale}%)`);
+  if (f.invert > 0) parts.push(`invert(${f.invert}%)`);
+  return parts.length > 0 ? parts.join(' ') : 'none';
+}
+
+export const PHOTO_FILTER_PRESETS: Array<{ name: string; patch: Partial<ImageFilters> }> = [
+  { name: 'Original', patch: { brightness: 100, contrast: 100, saturation: 100, hue: 0, sepia: 0, grayscale: 0, invert: 0, blur: 0, tintStrength: 0 } },
+  { name: 'Vivid', patch: { brightness: 106, contrast: 118, saturation: 138, sepia: 0, grayscale: 0 } },
+  { name: 'Mono', patch: { brightness: 104, contrast: 122, saturation: 0, grayscale: 100, sepia: 0 } },
+  { name: 'Warm Film', patch: { brightness: 104, contrast: 106, saturation: 112, sepia: 28, hue: -6 } },
+  { name: 'Cool Matte', patch: { brightness: 105, contrast: 92, saturation: 85, hue: 10, tintColor: '#38BDF8', tintStrength: 14 } },
+  { name: 'Sepia Ink', patch: { brightness: 98, contrast: 112, saturation: 65, sepia: 78 } },
+  { name: 'Cobalt Duo', patch: { brightness: 105, contrast: 125, grayscale: 100, tintColor: '#2563EB', tintStrength: 45 } },
+  { name: 'Noir Punch', patch: { brightness: 94, contrast: 148, grayscale: 100, sepia: 0 } },
+];
+
+export interface CutoutOptions {
+  tolerance: number; // 5 to 95
+  feather: number; // 0 to 25
+  mode: 'auto-edge' | 'global';
+  extraSeeds: Array<{ x: number; y: number }>; // pixel coords in working image
+  protectedPoints: Array<{ x: number; y: number }>; // foreground points to protect
+}
+
+interface RGB {
+  r: number;
+  g: number;
+  b: number;
+}
+
+// Perceptual redmean color distance (0..~765) normalized to 0..255 scale
+function colorDistance(r1: number, g1: number, b1: number, r2: number, g2: number, b2: number): number {
+  const rmean = (r1 + r2) * 0.5;
+  const dr = r1 - r2;
+  const dg = g1 - g2;
+  const db = b1 - b2;
+  const dist = Math.sqrt((((512 + rmean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rmean) * db * db) >> 8));
+  return dist / 3; // roughly 0..255
+}
+
+/**
+ * Local, 100% non-AI background removal engine using edge-color clustering,
+ * scanline/BFS flood-fill matting from image borders + user tap seeds,
+ * foreground color protection, and soft alpha feathering.
+ */
+export function removeBackgroundLocally(sourceImageData: ImageData, opts: CutoutOptions): ImageData {
+  const { width, height, data } = sourceImageData;
+  const out = new Uint8ClampedArray(data);
+  const total = width * height;
+
+  // 1. Sample border pixels to find dominant background palette clusters
+  const borderSamples: RGB[] = [];
+  const step = Math.max(1, Math.floor(Math.min(width, height) / 60));
+
+  for (let x = 0; x < width; x += step) {
+    const topIdx = x * 4;
+    if (data[topIdx + 3] > 20) borderSamples.push({ r: data[topIdx], g: data[topIdx + 1], b: data[topIdx + 2] });
+    const botIdx = ((height - 1) * width + x) * 4;
+    if (data[botIdx + 3] > 20) borderSamples.push({ r: data[botIdx], g: data[botIdx + 1], b: data[botIdx + 2] });
+  }
+  for (let y = 0; y < height; y += step) {
+    const leftIdx = (y * width) * 4;
+    if (data[leftIdx + 3] > 20) borderSamples.push({ r: data[leftIdx], g: data[leftIdx + 1], b: data[leftIdx + 2] });
+    const rightIdx = (y * width + (width - 1)) * 4;
+    if (data[rightIdx + 3] > 20) borderSamples.push({ r: data[rightIdx], g: data[rightIdx + 1], b: data[rightIdx + 2] });
+  }
+
+  // Cluster border colors into up to 4 representative colors
+  const clusters: Array<{ r: number; g: number; b: number; count: number }> = [];
+  for (const s of borderSamples) {
+    let matched = false;
+    for (const c of clusters) {
+      if (colorDistance(s.r, s.g, s.b, c.r, c.g, c.b) < 22) {
+        c.r = (c.r * c.count + s.r) / (c.count + 1);
+        c.g = (c.g * c.count + s.g) / (c.count + 1);
+        c.b = (c.b * c.count + s.b) / (c.count + 1);
+        c.count++;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched && clusters.length < 6) {
+      clusters.push({ r: s.r, g: s.g, b: s.b, count: 1 });
+    }
+  }
+
+  // Add user tap-to-refine seed colors as target background colors
+  const seedColors: RGB[] = clusters
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 4)
+    .map((c) => ({ r: c.r, g: c.g, b: c.b }));
+
+  for (const pt of opts.extraSeeds) {
+    const px = Math.max(0, Math.min(width - 1, Math.round(pt.x)));
+    const py = Math.max(0, Math.min(height - 1, Math.round(pt.y)));
+    const idx = (py * width + px) * 4;
+    if (data[idx + 3] > 10) {
+      seedColors.push({ r: data[idx], g: data[idx + 1], b: data[idx + 2] });
+    }
+  }
+
+  if (seedColors.length === 0) {
+    return new ImageData(out, width, height);
+  }
+
+  // Collect foreground protected colors
+  const protectedColors: RGB[] = opts.protectedPoints.map((pt) => {
+    const px = Math.max(0, Math.min(width - 1, Math.round(pt.x)));
+    const py = Math.max(0, Math.min(height - 1, Math.round(pt.y)));
+    const idx = (py * width + px) * 4;
+    return { r: data[idx], g: data[idx + 1], b: data[idx + 2] };
+  });
+
+  const hardTol = opts.tolerance;
+  const softTol = opts.tolerance + Math.max(4, opts.feather * 1.4);
+
+  // Alpha mask: 255 = keep opaque, 0 = fully removed
+  const alphaMask = new Uint8Array(total);
+  alphaMask.fill(255);
+
+  const minSeedDist = (idx4: number): number => {
+    const r = data[idx4], g = data[idx4 + 1], b = data[idx4 + 2];
+    // Check foreground protection first
+    for (const pc of protectedColors) {
+      if (colorDistance(r, g, b, pc.r, pc.g, pc.b) < Math.max(16, hardTol * 0.6)) {
+        return 999;
+      }
+    }
+    let best = 999;
+    for (const sc of seedColors) {
+      const d = colorDistance(r, g, b, sc.r, sc.g, sc.b);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  if (opts.mode === 'global') {
+    for (let i = 0; i < total; i++) {
+      const i4 = i * 4;
+      if (data[i4 + 3] === 0) {
+        alphaMask[i] = 0;
+        continue;
+      }
+      const dist = minSeedDist(i4);
+      if (dist <= hardTol) {
+        alphaMask[i] = 0;
+      } else if (dist < softTol) {
+        const t = (dist - hardTol) / Math.max(1, softTol - hardTol);
+        alphaMask[i] = Math.round(t * 255);
+      }
+    }
+  } else {
+    // Contiguous BFS edge-flood + extra seed flood
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    let head = 0;
+    let tail = 0;
+
+    const tryEnqueue = (idx: number) => {
+      if (idx < 0 || idx >= total || visited[idx]) return;
+      visited[idx] = 1;
+      const i4 = idx * 4;
+      if (data[i4 + 3] <= 10) {
+        alphaMask[idx] = 0;
+        queue[tail++] = idx;
+        return;
+      }
+      const dist = minSeedDist(i4);
+      if (dist <= hardTol) {
+        alphaMask[idx] = 0;
+        queue[tail++] = idx;
+      } else if (dist < softTol) {
+        const t = (dist - hardTol) / Math.max(1, softTol - hardTol);
+        alphaMask[idx] = Math.round(t * 255);
+      }
+    };
+
+    // Seed all four edges
+    for (let x = 0; x < width; x++) {
+      tryEnqueue(x);
+      tryEnqueue((height - 1) * width + x);
+    }
+    for (let y = 1; y < height - 1; y++) {
+      tryEnqueue(y * width);
+      tryEnqueue(y * width + (width - 1));
+    }
+
+    // Seed user tap points
+    for (const pt of opts.extraSeeds) {
+      const px = Math.max(0, Math.min(width - 1, Math.round(pt.x)));
+      const py = Math.max(0, Math.min(height - 1, Math.round(pt.y)));
+      tryEnqueue(py * width + px);
+    }
+
+    while (head < tail) {
+      const cur = queue[head++];
+      const cx = cur % width;
+      const cy = (cur - cx) / width;
+
+      if (cx > 0) tryEnqueue(cur - 1);
+      if (cx < width - 1) tryEnqueue(cur + 1);
+      if (cy > 0) tryEnqueue(cur - width);
+      if (cy < height - 1) tryEnqueue(cur + width);
+    }
+  }
+
+  // Optional subtle 3x3 edge alpha smoothing when feather > 0
+  if (opts.feather > 2) {
+    const smoothed = new Uint8Array(alphaMask);
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = y * width + x;
+        const a = alphaMask[i];
+        if (a > 0 && a < 255) {
+          const avg =
+            (alphaMask[i - 1] +
+              alphaMask[i + 1] +
+              alphaMask[i - width] +
+              alphaMask[i + width] +
+              a * 2) /
+            6;
+          smoothed[i] = Math.round(avg);
+        }
+      }
+    }
+    for (let i = 0; i < total; i++) {
+      out[i * 4 + 3] = Math.min(out[i * 4 + 3], smoothed[i]);
+    }
+  } else {
+    for (let i = 0; i < total; i++) {
+      out[i * 4 + 3] = Math.min(out[i * 4 + 3], alphaMask[i]);
+    }
+  }
+
+  return new ImageData(out, width, height);
+}
+
+/**
+ * Computes a fast multi-channel Sobel edge magnitude map (0..255)
+ * so both luminance edges and isoluminant hue edges are detected.
+ */
+export function computeEdgeMap(imgData: ImageData): Uint8Array {
+  const { width, height, data } = imgData;
+  const edges = new Uint8Array(width * height);
+  if (width < 3 || height < 3) return edges;
+
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const i00 = ((y - 1) * width + (x - 1)) * 4;
+      const i01 = i00 + 4;
+      const i02 = i00 + 8;
+      const i10 = (row + (x - 1)) * 4;
+      const i12 = i10 + 8;
+      const i20 = ((y + 1) * width + (x - 1)) * 4;
+      const i21 = i20 + 4;
+      const i22 = i20 + 8;
+
+      let maxGrad = 0;
+      for (let c = 0; c < 3; c++) {
+        const gx =
+          -data[i00 + c] +
+          data[i02 + c] -
+          2 * data[i10 + c] +
+          2 * data[i12 + c] -
+          data[i20 + c] +
+          data[i22 + c];
+        const gy =
+          -data[i00 + c] -
+          2 * data[i01 + c] -
+          data[i02 + c] +
+          data[i20 + c] +
+          2 * data[i21 + c] +
+          data[i22 + c];
+        const g = Math.abs(gx) + Math.abs(gy);
+        if (g > maxGrad) maxGrad = g;
+      }
+
+      // Normalize roughly from 0..1020 down to 0..255
+      edges[row + x] = Math.min(255, Math.round(maxGrad * 0.35));
+    }
+  }
+  return edges;
+}
+
+function blurGrayMask(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  radius: number
+): Uint8Array {
+  const r = Math.min(18, Math.max(1, Math.round(radius)));
+  const temp = new Uint8Array(mask.length);
+  const out = new Uint8Array(mask.length);
+  const win = r * 2 + 1;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let sum = 0;
+    for (let k = -r; k <= r; k++) {
+      sum += mask[row + Math.max(0, Math.min(width - 1, k))];
+    }
+    for (let x = 0; x < width; x++) {
+      temp[row + x] = Math.round(sum / win);
+      sum +=
+        mask[row + Math.min(width - 1, x + r + 1)] -
+        mask[row + Math.max(0, x - r)];
+    }
+  }
+
+  for (let x = 0; x < width; x++) {
+    let sum = 0;
+    for (let k = -r; k <= r; k++) {
+      sum += temp[Math.max(0, Math.min(height - 1, k)) * width + x];
+    }
+    for (let y = 0; y < height; y++) {
+      out[y * width + x] = Math.round(sum / win);
+      sum +=
+        temp[Math.min(height - 1, y + r + 1) * width + x] -
+        temp[Math.max(0, y - r) * width + x];
+    }
+  }
+  return out;
+}
+
+export interface CutoutWandOptions {
+  tolerance: number; // 1..95
+  feather: number; // 0..24
+  contiguous: boolean;
+  edgeProtect?: number; // 0..100
+}
+
+/**
+ * Generates a 0..255 selection mask seeded at (seed.x, seed.y).
+ * Supports contiguous flood-fill with edge resistance and global color matching.
+ */
+export function computeCutoutWandMask(
+  imgData: ImageData,
+  seed: { x: number; y: number },
+  opts: CutoutWandOptions,
+  edgeMap?: Uint8Array
+): Uint8Array {
+  const { width, height, data } = imgData;
+  const total = width * height;
+  const mask = new Uint8Array(total);
+  const px = Math.max(0, Math.min(width - 1, Math.round(seed.x)));
+  const py = Math.max(0, Math.min(height - 1, Math.round(seed.y)));
+  const startIdx4 = (py * width + px) * 4;
+  if (data[startIdx4 + 3] < 8) return mask;
+
+  const tr = data[startIdx4];
+  const tg = data[startIdx4 + 1];
+  const tb = data[startIdx4 + 2];
+
+  const hardTol = Math.max(3, opts.tolerance);
+  const softTol = hardTol + Math.max(2, opts.feather * 1.25);
+  const edgeProtect = opts.edgeProtect ?? 55;
+  const edgeLimit = 225 - edgeProtect * 1.45;
+
+  if (!opts.contiguous) {
+    for (let i = 0; i < total; i++) {
+      const i4 = i * 4;
+      if (data[i4 + 3] < 8) continue;
+      const d = colorDistance(data[i4], data[i4 + 1], data[i4 + 2], tr, tg, tb);
+      if (d <= hardTol) {
+        mask[i] = 255;
+      } else if (d < softTol) {
+        const t = 1 - (d - hardTol) / Math.max(1, softTol - hardTol);
+        mask[i] = Math.round(t * 255);
+      }
+    }
+  } else {
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    let head = 0;
+    let tail = 0;
+
+    const tryVisit = (idx: number, isStart = false) => {
+      if (idx < 0 || idx >= total || visited[idx]) return;
+      visited[idx] = 1;
+      const i4 = idx * 4;
+      if (data[i4 + 3] < 8) return;
+
+      const d = colorDistance(data[i4], data[i4 + 1], data[i4 + 2], tr, tg, tb);
+      const edgeVal = edgeMap ? edgeMap[idx] : 0;
+
+      if (!isStart && edgeVal > edgeLimit && d > hardTol * 0.45) {
+        if (d < softTol) {
+          const t = (1 - (d - hardTol * 0.45) / Math.max(1, softTol - hardTol * 0.45)) * 0.65;
+          mask[idx] = Math.max(mask[idx], Math.round(Math.max(0, t) * 255));
+        }
+        return;
+      }
+
+      if (d <= hardTol) {
+        mask[idx] = 255;
+        queue[tail++] = idx;
+      } else if (d < softTol) {
+        const t = 1 - (d - hardTol) / Math.max(1, softTol - hardTol);
+        mask[idx] = Math.round(t * 255);
+      }
+    };
+
+    tryVisit(py * width + px, true);
+    while (head < tail) {
+      const cur = queue[head++];
+      const cx = cur % width;
+      const cy = (cur - cx) / width;
+      if (cx > 0) tryVisit(cur - 1);
+      if (cx < width - 1) tryVisit(cur + 1);
+      if (cy > 0) tryVisit(cur - width);
+      if (cy < height - 1) tryVisit(cur + width);
+    }
+  }
+
+  if (opts.feather > 0) {
+    return blurGrayMask(mask, width, height, Math.max(1, Math.round(opts.feather * 0.6)));
+  }
+  return mask;
+}
+
+export function combineCutoutMasks(
+  prev: Uint8Array | null,
+  incoming: Uint8Array,
+  mode: 'replace' | 'add' | 'subtract'
+): Uint8Array {
+  if (!prev || mode === 'replace') {
+    return new Uint8Array(incoming);
+  }
+  const out = new Uint8Array(prev.length);
+  if (mode === 'add') {
+    for (let i = 0; i < out.length; i++) {
+      out[i] = Math.max(prev[i], incoming[i]);
+    }
+    return out;
+  }
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Math.max(0, prev[i] - incoming[i]);
+  }
+  return out;
+}
+
+export function applyCutoutWandMask(
+  imgData: ImageData,
+  mask: Uint8Array,
+  action: 'erase' | 'keep-only'
+): ImageData {
+  const { width, height, data } = imgData;
+  const out = new Uint8ClampedArray(data);
+  const total = width * height;
+  for (let i = 0; i < total; i++) {
+    const i4 = i * 4;
+    if (out[i4 + 3] === 0) continue;
+    const m = mask[i] / 255;
+    out[i4 + 3] =
+      action === 'erase'
+        ? Math.round(out[i4 + 3] * (1 - m))
+        : Math.round(out[i4 + 3] * m);
+  }
+  return new ImageData(out, width, height);
+}
+
+export interface MagicBrushDabOptions {
+  radius: number;
+  softness: number; // 0..1
+  tolerance: number; // 5..90
+  edgeSensitivity: number; // 0..100
+  lockedTargetColor?: RGB | null;
+}
+
+let magicVisitedBuf = new Uint8Array(0);
+let magicQueueBuf = new Int32Array(0);
+
+/**
+ * Edge-aware Magic Brush Eraser dab:
+ * Samples target color near the brush center (or uses lockedTargetColor),
+ * then performs a bounded local flood inside the brush radius that stops
+ * cleanly at Sobel edges and color discontinuities.
+ */
+export function paintMagicBrushDab(
+  working: ImageData,
+  original: ImageData,
+  edgeMap: Uint8Array,
+  cx: number,
+  cy: number,
+  opts: MagicBrushDabOptions
+): { sampledColor: RGB | null; erasedAny: boolean } {
+  const { width, height, data } = working;
+  const origData = original.data;
+  const radius = Math.max(2, opts.radius);
+  const rSq = radius * radius;
+  const minX = Math.max(0, Math.floor(cx - radius));
+  const maxX = Math.min(width - 1, Math.ceil(cx + radius));
+  const minY = Math.max(0, Math.floor(cy - radius));
+  const maxY = Math.min(height - 1, Math.ceil(cy + radius));
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  if (bw <= 0 || bh <= 0) return { sampledColor: opts.lockedTargetColor ?? null, erasedAny: false };
+
+  const hardTol = Math.max(6, opts.tolerance);
+  const softTol = hardTol + Math.max(6, opts.softness * 26);
+  const edgeLimit = 225 - opts.edgeSensitivity * 1.6;
+  const stepColorLimit = Math.max(12, opts.tolerance * 0.95 - opts.edgeSensitivity * 0.22);
+
+  // Find best seed inside brush radius
+  let seedX = -1;
+  let seedY = -1;
+  let bestScore = Infinity;
+
+  const centerX = Math.max(minX, Math.min(maxX, Math.round(cx)));
+  const centerY = Math.max(minY, Math.min(maxY, Math.round(cy)));
+  const centerIdx4 = (centerY * width + centerX) * 4;
+
+  if (!opts.lockedTargetColor && data[centerIdx4 + 3] > 10) {
+    seedX = centerX;
+    seedY = centerY;
+  } else {
+    const searchR = opts.lockedTargetColor ? radius * 0.92 : radius * 0.65;
+    const searchRSq = searchR * searchR;
+    const locked = opts.lockedTargetColor;
+    for (let y = minY; y <= maxY; y++) {
+      const dy = y - cy;
+      const dySq = dy * dy;
+      const rowOff = y * width;
+      for (let x = minX; x <= maxX; x++) {
+        const dx = x - cx;
+        const dSq = dx * dx + dySq;
+        if (dSq > searchRSq) continue;
+        const i4 = (rowOff + x) * 4;
+        if (data[i4 + 3] <= 10) continue;
+        const dCenter = Math.sqrt(dSq);
+        if (locked) {
+          const cd = colorDistance(
+            origData[i4],
+            origData[i4 + 1],
+            origData[i4 + 2],
+            locked.r,
+            locked.g,
+            locked.b
+          );
+          if (cd > softTol) continue;
+          const score = cd * 2 + dCenter;
+          if (score < bestScore) {
+            bestScore = score;
+            seedX = x;
+            seedY = y;
+          }
+        } else if (dCenter < bestScore) {
+          bestScore = dCenter;
+          seedX = x;
+          seedY = y;
+        }
+      }
+    }
+  }
+
+  if (seedX < 0 || seedY < 0) {
+    return { sampledColor: opts.lockedTargetColor ?? null, erasedAny: false };
+  }
+
+  const seedIdx4 = (seedY * width + seedX) * 4;
+  const sampledColor: RGB = opts.lockedTargetColor ?? {
+    r: origData[seedIdx4],
+    g: origData[seedIdx4 + 1],
+    b: origData[seedIdx4 + 2],
+  };
+
+  const tr = sampledColor.r;
+  const tg = sampledColor.g;
+  const tb = sampledColor.b;
+  const innerR = radius * (1 - opts.softness * 0.72);
+  const invOuterR = 1 / Math.max(0.5, radius - innerR);
+  const invSoftSpan = 1 / Math.max(1, softTol - hardTol);
+  const edgeSoftThresh = edgeLimit * 0.72;
+  const invEdgeSpan = 1 / Math.max(16, edgeLimit * 0.55);
+
+  const localTotal = bw * bh;
+  if (magicVisitedBuf.length < localTotal) {
+    magicVisitedBuf = new Uint8Array(localTotal);
+    magicQueueBuf = new Int32Array(localTotal);
+  } else {
+    magicVisitedBuf.fill(0, 0, localTotal);
+  }
+  const visited = magicVisitedBuf;
+  const queue = magicQueueBuf;
+  let head = 0;
+  let tail = 0;
+  let erasedAny = false;
+
+  const startLocal = (seedY - minY) * bw + (seedX - minX);
+  visited[startLocal] = 1;
+  queue[tail++] = startLocal;
+
+  const processDabPixel = (gx: number, gy: number): boolean => {
+    const dx = gx - cx;
+    const dy = gy - cy;
+    const dSq = dx * dx + dy * dy;
+    if (dSq > rSq) return false;
+    const gIdx = gy * width + gx;
+    const i4 = gIdx * 4;
+    if (data[i4 + 3] <= 2) return false;
+
+    const d = colorDistance(origData[i4], origData[i4 + 1], origData[i4 + 2], tr, tg, tb);
+    if (d > softTol) return false;
+
+    const dist = Math.sqrt(dSq);
+    const edgeVal = edgeMap[gIdx] ?? 0;
+    const colorAlpha = d <= hardTol ? 1 : 1 - (d - hardTol) * invSoftSpan;
+    const brushAlpha = dist <= innerR ? 1 : 1 - (dist - innerR) * invOuterR;
+    const edgeDamp =
+      edgeVal > edgeSoftThresh
+        ? Math.max(0.12, 1 - (edgeVal - edgeSoftThresh) * invEdgeSpan)
+        : 1;
+
+    const eraseFactor = Math.max(0, Math.min(1, colorAlpha * brushAlpha * edgeDamp));
+    if (eraseFactor > 0.01) {
+      const nextA = Math.round(data[i4 + 3] * (1 - eraseFactor));
+      if (nextA < data[i4 + 3]) {
+        data[i4 + 3] = nextA;
+        erasedAny = true;
+      }
+    }
+    return d <= hardTol && edgeVal <= edgeLimit;
+  };
+
+  const startExpand = processDabPixel(seedX, seedY);
+  if (!startExpand) {
+    const startI4 = (seedY * width + seedX) * 4;
+    const startD = colorDistance(origData[startI4], origData[startI4 + 1], origData[startI4 + 2], tr, tg, tb);
+    if (startD > softTol) {
+      return { sampledColor, erasedAny };
+    }
+  }
+
+  const edgeStepLimit = edgeLimit * 0.65;
+  const tryNeighbor = (nlx: number, nly: number, cr: number, cg: number, cb: number) => {
+    if (nlx < 0 || nlx >= bw || nly < 0 || nly >= bh) return;
+    const nLocal = nly * bw + nlx;
+    if (visited[nLocal]) return;
+    visited[nLocal] = 1;
+
+    const ngx = minX + nlx;
+    const ngy = minY + nly;
+    const nIdx = ngy * width + ngx;
+    const nI4 = nIdx * 4;
+    const stepDist = colorDistance(cr, cg, cb, origData[nI4], origData[nI4 + 1], origData[nI4 + 2]);
+    const nEdge = edgeMap[nIdx] ?? 0;
+    if (stepDist > stepColorLimit && nEdge > edgeStepLimit) {
+      return;
+    }
+    if (processDabPixel(ngx, ngy)) {
+      queue[tail++] = nLocal;
+    }
+  };
+
+  while (head < tail) {
+    const curL = queue[head++];
+    const lx = curL % bw;
+    const ly = (curL - lx) / bw;
+    const curI4 = ((minY + ly) * width + (minX + lx)) * 4;
+    const cr = origData[curI4];
+    const cg = origData[curI4 + 1];
+    const cb = origData[curI4 + 2];
+
+    tryNeighbor(lx - 1, ly, cr, cg, cb);
+    tryNeighbor(lx + 1, ly, cr, cg, cb);
+    tryNeighbor(lx, ly - 1, cr, cg, cb);
+    tryNeighbor(lx, ly + 1, cr, cg, cb);
+  }
+
+  return { sampledColor, erasedAny };
+}
+
+export function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(e);
+    img.src = src;
+  });
+}
