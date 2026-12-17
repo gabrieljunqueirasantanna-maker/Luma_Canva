@@ -20,7 +20,8 @@ export type ActiveEditorKind =
   | 'text'
   | 'shape'
   | 'crop'
-  | 'cutout';
+  | 'cutout'
+  | 'animate';
 
 export interface SessionUiState {
   docId: string;

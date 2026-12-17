@@ -128,6 +128,7 @@ interface LayerInspectorProps {
   initialTab?: 'style' | 'effects' | 'animate' | 'arrange';
   onPreviewSlide?: () => void;
   onApplyAnimationToAllOnSlide?: (anim: LayerAnimationSpec) => void;
+  onOpenAnimationViewer?: () => void;
 }
 
 const MASKS: Array<{ id: LayerMask; label: string }> = [
@@ -170,6 +171,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   initialTab,
   onPreviewSlide,
   onApplyAnimationToAllOnSlide,
+  onOpenAnimationViewer,
 }) => {
   const [tab, setTab] = useState<'style' | 'effects' | 'animate' | 'arrange'>(initialTab ?? 'style');
   const [nudgeStep, setNudgeStep] = useState<1 | 10>(10);
@@ -2016,6 +2018,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
           onChange={(nextAnim, commit = true) => onUpdate({ animation: nextAnim }, commit)}
           onPreviewSlide={onPreviewSlide}
           onApplyToAllOnSlide={onApplyAnimationToAllOnSlide}
+          onOpenAnimationViewer={onOpenAnimationViewer}
         />
       )}
 

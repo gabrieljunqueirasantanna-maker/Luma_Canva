@@ -240,7 +240,7 @@ export const SvgEditorModal: React.FC<SvgEditorModalProps> = ({
 
   useEffect(() => {
     let active = true;
-    const url = svgMarkupToDataUrl(liveSvgMarkup);
+    const url = svgMarkupToDataUrl(liveSvgMarkup, true);
     loadImageElement(url)
       .then((img) => {
         if (!active) return;
@@ -258,9 +258,9 @@ export const SvgEditorModal: React.FC<SvgEditorModalProps> = ({
 
   const maxDim = 900;
   const normScale = maxDim / Math.max(1, layer.width, layer.height);
-  const innerW = Math.max(40, Math.round(layer.width * normScale));
-  const innerH = Math.max(40, Math.round(layer.height * normScale));
-  const previewScale = innerW / Math.max(1, layer.width);
+  const innerW = Math.max(1, Math.round(layer.width * normScale));
+  const innerH = Math.max(1, Math.round(layer.height * normScale));
+  const previewScale = normScale;
   const effRot = showOriginal ? layer.rotation : rotation;
   const rotRad = (effRot * Math.PI) / 180;
   const rotW = Math.abs(innerW * Math.cos(rotRad)) + Math.abs(innerH * Math.sin(rotRad));

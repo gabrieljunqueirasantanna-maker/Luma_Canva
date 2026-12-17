@@ -680,7 +680,7 @@ function drawCropMarks(
   ctx.restore();
 }
 
-function renderDocumentToExportCanvas(
+export function renderDocumentToExportCanvas(
   doc: DesignDocument,
   scale: number,
   opaqueFallbackWhite: boolean,

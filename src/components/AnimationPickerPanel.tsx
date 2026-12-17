@@ -9,6 +9,7 @@ import {
   CopyCheck,
   Film,
   Layers,
+  Maximize2,
   Play,
   Presentation,
   RotateCcw,
@@ -228,6 +229,7 @@ interface AssetAnimationEditorProps {
   onChange: (next: LayerAnimationSpec, commit?: boolean) => void;
   onPreviewSlide?: () => void;
   onApplyToAllOnSlide?: (anim: LayerAnimationSpec) => void;
+  onOpenAnimationViewer?: () => void;
 }
 
 export const AssetAnimationEditor: React.FC<AssetAnimationEditorProps> = ({
@@ -236,6 +238,7 @@ export const AssetAnimationEditor: React.FC<AssetAnimationEditorProps> = ({
   onChange,
   onPreviewSlide,
   onApplyToAllOnSlide,
+  onOpenAnimationViewer,
 }) => {
   const [catFilter, setCatFilter] = useState<'All' | 'Basic' | 'Motion' | 'Expressive' | 'Futuristic'>('All');
   const anim = normalizeLayerAnimation(animation);
@@ -264,6 +267,17 @@ export const AssetAnimationEditor: React.FC<AssetAnimationEditorProps> = ({
           </div>
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {onOpenAnimationViewer && (
+            <button
+              type="button"
+              onClick={onOpenAnimationViewer}
+              className="min-h-[34px] px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+              title="Open dedicated Animation Viewer"
+            >
+              <Maximize2 className="w-3 h-3" />
+              Viewer
+            </button>
+          )}
           {onPreviewSlide && (
             <button
               type="button"

@@ -98,13 +98,13 @@ export const EditorPreviewStage: React.FC<EditorPreviewStageProps> = ({
   const pad = 16;
   const availW = Math.max(120, viewportSize.w - pad);
   const availH = Math.max(120, viewportSize.h - pad);
-  const rawFit = Math.min(
-    availW / Math.max(1, canvasWidth),
-    availH / Math.max(1, canvasHeight)
-  );
+  const safeCanvasW = Math.max(1, canvasWidth);
+  const safeCanvasH = Math.max(1, canvasHeight);
+  const aspect = safeCanvasW / safeCanvasH;
+  const rawFit = Math.min(availW / safeCanvasW, availH / safeCanvasH);
   const fitScale = Math.min(1.5, Math.max(0.04, rawFit));
-  const baseFitW = canvasWidth * fitScale;
-  const baseFitH = canvasHeight * fitScale;
+  const baseFitW = safeCanvasW * fitScale;
+  const baseFitH = safeCanvasH * fitScale;
 
   const clampPan = useCallback(
     (px: number, py: number, z: number) => {
@@ -391,8 +391,17 @@ export const EditorPreviewStage: React.FC<EditorPreviewStageProps> = ({
     onZoomChange(1);
   };
 
-  const displayWidth = Math.max(24, Math.round(baseFitW * zoom));
-  const displayHeight = Math.max(24, Math.round(baseFitH * zoom));
+  const exactW = baseFitW * zoom;
+  const exactH = baseFitH * zoom;
+  let displayWidth: number;
+  let displayHeight: number;
+  if (exactW >= exactH) {
+    displayWidth = Math.max(4, Math.round(exactW));
+    displayHeight = Math.max(2, Math.round(displayWidth / aspect));
+  } else {
+    displayHeight = Math.max(4, Math.round(exactH));
+    displayWidth = Math.max(2, Math.round(displayHeight * aspect));
+  }
   const isFit = Math.abs(zoom - 1) < 0.03;
 
   return (

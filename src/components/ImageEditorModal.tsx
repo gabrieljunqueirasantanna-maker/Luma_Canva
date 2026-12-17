@@ -147,10 +147,6 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
   const [previewZoom, setPreviewZoom] = useState<number>(draft?.previewZoom ?? 1);
   const [showOriginal, setShowOriginal] = useState(false);
   const [ready, setReady] = useState(false);
-  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({
-    w: layer.width || 800,
-    h: layer.height || 800,
-  });
   const [backdropMode, setBackdropMode] = useState<EditorBackdropMode>(
     draft?.backdropMode ?? (doc ? 'canvas' : 'checker')
   );
@@ -197,10 +193,6 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
       .then((img) => {
         if (!active) return;
         imgRef.current = img;
-        setNaturalSize({
-          w: img.naturalWidth || layer.width || 800,
-          h: img.naturalHeight || layer.height || 800,
-        });
         setReady(true);
       })
       .catch(() => {
@@ -209,12 +201,12 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
     return () => {
       active = false;
     };
-  }, [layer.srcDataUrl, layer.width, layer.height]);
+  }, [layer.srcDataUrl]);
 
   const maxSide = 1200;
-  const previewScale = Math.min(1, maxSide / Math.max(1, naturalSize.w, naturalSize.h));
-  const innerW = Math.max(1, Math.round(naturalSize.w * previewScale));
-  const innerH = Math.max(1, Math.round(naturalSize.h * previewScale));
+  const previewScale = Math.min(2, maxSide / Math.max(1, layer.width, layer.height));
+  const innerW = Math.max(1, Math.round(layer.width * previewScale));
+  const innerH = Math.max(1, Math.round(layer.height * previewScale));
   const effRot = showOriginal ? layer.rotation : rotation;
   const rotRad = (effRot * Math.PI) / 180;
   const rotW = Math.abs(innerW * Math.cos(rotRad)) + Math.abs(innerH * Math.sin(rotRad));
@@ -251,6 +243,14 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
 
     const insetX = (w - innerW) / 2;
     const insetY = (h - innerH) / 2;
+    const cropX = layer.crop?.x ?? 0;
+    const cropY = layer.crop?.y ?? 0;
+    const cropW = layer.crop?.w ?? 1;
+    const cropH = layer.crop?.h ?? 1;
+    const sx = cropX * img.naturalWidth;
+    const sy = cropY * img.naturalHeight;
+    const sw = Math.max(1, cropW * img.naturalWidth);
+    const sh = Math.max(1, cropH * img.naturalHeight);
 
     ctx.clearRect(0, 0, w, h);
     drawEditorPreviewBackdrop(
@@ -272,7 +272,9 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
       ctx.translate(w / 2, h / 2);
       if (layer.rotation !== 0) ctx.rotate((layer.rotation * Math.PI) / 180);
       if (layer.flipX || layer.flipY) ctx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
-      ctx.drawImage(img, -innerW / 2, -innerH / 2, innerW, innerH);
+      ctx.translate(-innerW / 2, -innerH / 2);
+      applyMaskPath(ctx, layer.mask, innerW, innerH, Math.round(layer.cornerRadius * scale));
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, innerW, innerH);
       ctx.restore();
       return;
     }
@@ -288,7 +290,7 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
         const octx = off.getContext('2d');
         if (octx) {
           octx.filter = buildCssFilterString(filters);
-          octx.drawImage(img, 0, 0, innerW, innerH);
+          octx.drawImage(img, sx, sy, sw, sh, 0, 0, innerW, innerH);
           octx.filter = 'none';
           octx.globalCompositeOperation = 'source-atop';
           octx.globalAlpha = filters.tintStrength / 100;
@@ -298,7 +300,7 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
         }
       } else {
         targetCtx.filter = buildCssFilterString(filters);
-        targetCtx.drawImage(img, 0, 0, innerW, innerH);
+        targetCtx.drawImage(img, sx, sy, sw, sh, 0, 0, innerW, innerH);
       }
       targetCtx.restore();
     };

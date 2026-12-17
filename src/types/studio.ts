@@ -617,7 +617,7 @@ export interface SavedPalette {
   gradients: GradientSpec[];
 }
 
-export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'svg' | 'pdf' | 'json';
+export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'svg' | 'pdf' | 'docx' | 'pptx' | 'json';
 
 export interface OnlineAssetResult {
   id: string;

@@ -447,9 +447,9 @@ export const TextEditorModal: React.FC<TextEditorModalProps> = ({
 
   const activeLayer = showOriginal ? layer : draftLayer;
 
-  const targetW = Math.max(120, activeLayer.width);
+  const targetW = Math.max(1, activeLayer.width);
   const measuredContentH = measureTextLayerHeight(activeLayer);
-  const targetH = Math.max(80, activeLayer.height, measuredContentH);
+  const targetH = Math.max(1, activeLayer.height, measuredContentH);
   const rotDeg = activeLayer.rotation || 0;
   const rotRad = (rotDeg * Math.PI) / 180;
   const rotW = Math.abs(targetW * Math.cos(rotRad)) + Math.abs(targetH * Math.sin(rotRad));
@@ -465,9 +465,9 @@ export const TextEditorModal: React.FC<TextEditorModalProps> = ({
   );
   const totalW = Math.ceil(rotW) + stagePad * 2;
   const totalH = Math.ceil(rotH) + stagePad * 2;
-  const previewScale = Math.min(2, 1400 / Math.max(totalW, totalH));
-  const previewW = Math.max(120, Math.round(totalW * previewScale));
-  const previewH = Math.max(100, Math.round(totalH * previewScale));
+  const previewScale = Math.min(2, 1400 / Math.max(1, totalW, totalH));
+  const previewW = Math.max(1, Math.round(totalW * previewScale));
+  const previewH = Math.max(1, Math.round(totalH * previewScale));
 
   // Render live text preview with real underlying canvas backdrop
   useEffect(() => {

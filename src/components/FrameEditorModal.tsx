@@ -209,8 +209,8 @@ export const FrameEditorModal: React.FC<FrameEditorModalProps> = ({
 
   const maxDim = 900;
   const baseScale = maxDim / Math.max(1, layer.width, layer.height);
-  const baseW = Math.max(60, Math.round(layer.width * baseScale));
-  const baseH = Math.max(60, Math.round(layer.height * baseScale));
+  const baseW = Math.max(1, Math.round(layer.width * baseScale));
+  const baseH = Math.max(1, Math.round(layer.height * baseScale));
 
   const effRot = showOriginal ? layer.rotation : rotation;
   const rotRad = (effRot * Math.PI) / 180;
@@ -233,7 +233,7 @@ export const FrameEditorModal: React.FC<FrameEditorModalProps> = ({
 
   const previewW = Math.ceil(rotW) + stageMargin * 2;
   const previewH = Math.ceil(rotH) + stageMargin * 2;
-  const localScale = baseW / Math.max(1, layer.width);
+  const localScale = baseScale;
 
   useEffect(() => {
     const canvas = canvasRef.current;

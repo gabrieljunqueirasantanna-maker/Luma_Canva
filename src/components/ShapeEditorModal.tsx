@@ -220,9 +220,9 @@ export const ShapeEditorModal: React.FC<ShapeEditorModalProps> = ({
 
   const maxDim = 900;
   const normScale = maxDim / Math.max(1, layer.width, layer.height);
-  const innerW = Math.max(40, Math.round(layer.width * normScale));
-  const innerH = Math.max(24, Math.round(layer.height * normScale));
-  const previewScale = innerW / Math.max(1, layer.width);
+  const innerW = Math.max(1, Math.round(layer.width * normScale));
+  const innerH = Math.max(1, Math.round(layer.height * normScale));
+  const previewScale = normScale;
   const effRot = showOriginal ? layer.rotation : rotation;
   const rotRad = (effRot * Math.PI) / 180;
   const rotW = Math.abs(innerW * Math.cos(rotRad)) + Math.abs(innerH * Math.sin(rotRad));

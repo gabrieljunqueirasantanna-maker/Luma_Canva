@@ -99,13 +99,14 @@ export function drawEditorPreviewBackdrop(
   if (backdropMode === 'canvas' && doc && backdropCanvas) {
     const sx = drawW / Math.max(1, layer.width);
     const sy = drawH / Math.max(1, layer.height);
+    const uniformScale = drawW >= drawH ? sx : sy;
     ctx.save();
-    ctx.translate(insetX, insetY);
-    ctx.scale(sx, sy);
-    ctx.translate(-layer.x, -layer.y);
+    ctx.translate(insetX + drawW / 2, insetY + drawH / 2);
+    ctx.scale(uniformScale, uniformScale);
+    ctx.translate(-(layer.x + layer.width / 2), -(layer.y + layer.height / 2));
     ctx.drawImage(backdropCanvas, 0, 0, doc.width, doc.height);
     ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
-    ctx.lineWidth = 1 / Math.max(0.05, Math.min(sx, sy));
+    ctx.lineWidth = 1 / Math.max(0.05, uniformScale);
     ctx.strokeRect(0, 0, doc.width, doc.height);
     ctx.restore();
   }

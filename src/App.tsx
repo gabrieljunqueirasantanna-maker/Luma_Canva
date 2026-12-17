@@ -36,6 +36,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { AnimationEditorModal } from './components/AnimationEditorModal';
 import { CanvasViewport, DrawToolSettings, LayerPatchItem } from './components/CanvasViewport';
 import { CropModal } from './components/CropModal';
 import { CutoutModal } from './components/CutoutModal';
@@ -325,6 +326,11 @@ export default function App() {
       ? validRestoredLayerId(restoredUi.activeEditor.layerId, 'image')
       : null
   );
+  const [animationEditorLayerId, setAnimationEditorLayerId] = useState<string | null>(() =>
+    restoredUi?.activeEditor?.kind === 'animate'
+      ? validRestoredLayerId(restoredUi.activeEditor.layerId)
+      : null
+  );
   const inspectorSnapshotRef = useRef<LayerItem | null>(null);
   const framePhotoInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFrameCellRef = useRef<{ frameId: string; cellId: string } | null>(null);
@@ -568,6 +574,8 @@ export default function App() {
     ? { kind: 'crop', layerId: cropLayerId }
     : cutoutLayerId
     ? { kind: 'cutout', layerId: cutoutLayerId }
+    : animationEditorLayerId
+    ? { kind: 'animate', layerId: animationEditorLayerId }
     : null;
 
   const viewScreenRef = useRef(viewScreen);
@@ -2207,6 +2215,8 @@ export default function App() {
   const cutoutLayer =
     (doc.layers.find((l) => l.id === cutoutLayerId && l.type === 'image') as ImageLayer | undefined) ??
     null;
+  const animationEditorLayer =
+    doc.layers.find((l) => l.id === animationEditorLayerId) ?? null;
 
   const openMobileInspector = useCallback(
     (requestedTab: 'style' | 'effects' | 'animate' | 'arrange' = 'style') => {
@@ -3925,7 +3935,7 @@ export default function App() {
                 {studioMode === 'design' && (
                   <button
                     type="button"
-                    onClick={() => openMobileInspector('animate')}
+                    onClick={() => setAnimationEditorLayerId(selectedLayer.id)}
                     className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                       selectedLayer.animation?.enter && selectedLayer.animation.enter !== 'none'
                         ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
@@ -4109,6 +4119,7 @@ export default function App() {
                     initialTab={inspectorTabRequest}
                     onPreviewSlide={triggerSlidePreview}
                     onApplyAnimationToAllOnSlide={handleApplyAnimationToAllOnSlide}
+                    onOpenAnimationViewer={() => setAnimationEditorLayerId(selectedLayer.id)}
                   />
                 )
               )}
@@ -4152,7 +4163,7 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => openMobileInspector('animate')}
+              onClick={() => setAnimationEditorLayerId(selectedLayer.id)}
               className="min-h-[44px] px-4 rounded-xl bg-indigo-600 text-white text-xs font-semibold shadow-lg flex items-center gap-2"
             >
               <Sparkles className="w-4 h-4" />
@@ -4304,6 +4315,10 @@ export default function App() {
                   initialTab={inspectorTabRequest}
                   onPreviewSlide={triggerSlidePreview}
                   onApplyAnimationToAllOnSlide={handleApplyAnimationToAllOnSlide}
+                  onOpenAnimationViewer={() => {
+                    setMobileSheet(null);
+                    setAnimationEditorLayerId(selectedLayer.id);
+                  }}
                 />
               ) : (
                 mobileSheet !== 'inspector' && renderToolContent(mobileSheet)
@@ -4571,6 +4586,24 @@ export default function App() {
             showToast('Restored original image');
           }}
           onClose={() => setCutoutLayerId(null)}
+        />
+      )}
+
+      {animationEditorLayer && (
+        <AnimationEditorModal
+          layer={animationEditorLayer}
+          doc={doc}
+          onApply={(animation) => {
+            handleUpdateLayer(animationEditorLayer.id, { animation }, true);
+            setAnimationEditorLayerId(null);
+            showToast('Applied animation');
+          }}
+          onApplyToAllOnSlide={(animation) => {
+            handleApplyAnimationToAllOnSlide(animation);
+            setAnimationEditorLayerId(null);
+          }}
+          onPreviewSlide={triggerSlidePreview}
+          onClose={() => setAnimationEditorLayerId(null)}
         />
       )}
 

@@ -1447,7 +1447,7 @@ export interface RenderAnimatedSlideOptions {
   onAsyncImageLoad?: () => void;
 }
 
-function drawLayerWithFrameTransform(
+export function drawLayerWithFrameTransform(
   ctx: CanvasRenderingContext2D,
   layer: LayerItem,
   tf: LayerFrameTransform,
