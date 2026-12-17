@@ -13,6 +13,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Checkout debug keystore (branch signing)
+        uses: actions/checkout@v4
+        with:
+          ref: signing
+          path: signing-key
+
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -32,14 +38,11 @@ jobs:
       - name: Install dependencies
         run: bun install
 
+      - name: Ensure Capacitor and export plugins are installed
+        run: bun add @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/filesystem@latest @capacitor/share@latest
+
       - name: Build Vite web app (outputs to dist/)
         run: bun run build
-        # If you use a build-time API key, uncomment below and add the secret in GitHub:
-        # env:
-        #   VITE_GEMINI_API_KEY: ${{ secrets.VITE_GEMINI_API_KEY }}
-
-      - name: Install Capacitor
-        run: bun add @capacitor/core @capacitor/cli @capacitor/android
 
       - name: Initialize Capacitor
         run: npx cap init "Gabriel App" "com.gabrieljunqueira.app" --web-dir dist
@@ -49,6 +52,11 @@ jobs:
 
       - name: Sync web assets into Android
         run: npx cap sync android
+
+      - name: Install stable debug keystore
+        run: |
+          mkdir -p ~/.android
+          cp signing-key/debug.keystore ~/.android/debug.keystore
 
       - name: Build Debug APK
         run: |
