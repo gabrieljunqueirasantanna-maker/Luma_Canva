@@ -8,6 +8,16 @@ import {
   TemplatePreset,
 } from '../types/studio';
 
+export interface StoredMediaRecord {
+  id: string;
+  mimeType: string;
+  blob: Blob;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  updatedAt: number;
+}
+
 interface LumaCanvasDB extends DBSchema {
   projects: {
     key: string;
@@ -30,13 +40,17 @@ interface LumaCanvasDB extends DBSchema {
     key: string;
     value: CustomBrushPreset;
   };
+  mediaBlobs: {
+    key: string;
+    value: StoredMediaRecord;
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<LumaCanvasDB>> | null = null;
 
 function getDb() {
   if (!dbPromise) {
-    dbPromise = openDB<LumaCanvasDB>('lumacanvas-studio-db', 2, {
+    dbPromise = openDB<LumaCanvasDB>('lumacanvas-studio-db', 3, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('projects')) {
           const projectStore = db.createObjectStore('projects', { keyPath: 'id' });
@@ -53,6 +67,9 @@ function getDb() {
         }
         if (!db.objectStoreNames.contains('customBrushes')) {
           db.createObjectStore('customBrushes', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('mediaBlobs')) {
+          db.createObjectStore('mediaBlobs', { keyPath: 'id' });
         }
       },
     });
@@ -166,4 +183,42 @@ export async function saveCustomBrush(brush: CustomBrushPreset): Promise<void> {
 export async function deleteCustomBrush(id: string): Promise<void> {
   const db = await getDb();
   await db.delete('customBrushes', id);
+}
+
+const memoryMediaFallback = new Map<string, StoredMediaRecord>();
+
+export async function saveMediaBlob(record: StoredMediaRecord): Promise<void> {
+  memoryMediaFallback.set(record.id, record);
+  try {
+    const db = await getDb();
+    await db.put('mediaBlobs', record);
+  } catch (err) {
+    console.warn('Failed to persist media blob in IndexedDB:', err);
+  }
+}
+
+export async function getMediaBlob(id: string): Promise<StoredMediaRecord | null> {
+  const mem = memoryMediaFallback.get(id);
+  if (mem) return mem;
+  try {
+    const db = await getDb();
+    const rec = await db.get('mediaBlobs', id);
+    if (rec) {
+      memoryMediaFallback.set(id, rec);
+      return rec;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteMediaBlob(id: string): Promise<void> {
+  memoryMediaFallback.delete(id);
+  try {
+    const db = await getDb();
+    await db.delete('mediaBlobs', id);
+  } catch {
+    // ignore cleanup error
+  }
 }

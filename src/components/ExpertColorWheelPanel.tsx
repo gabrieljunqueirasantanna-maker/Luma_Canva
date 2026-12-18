@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeftRight, Plus, X } from 'lucide-react';
+import { ArrowLeftRight, Plus } from 'lucide-react';
 import { hsvToHex, rgbToHsv } from '../engine/expertPixelEngine';
 import { SavedPalette } from '../types/studio';
 
@@ -180,30 +180,20 @@ export const ExpertColorWheelPanel: React.FC<ExpertColorWheelPanelProps> = ({
   };
 
   return (
-    <div className="w-72 sm:w-80 bg-[#121826]/96 backdrop-blur-md border border-slate-700/70 rounded-2xl shadow-2xl text-slate-100 overflow-hidden flex flex-col max-h-[68dvh]">
-      <div className="px-3.5 py-2.5 border-b border-slate-700/60 flex items-center justify-between gap-2 shrink-0">
-        <span className="text-xs font-semibold text-slate-100">Color Wheel</span>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => onSaveToPalette(color)}
-            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1 whitespace-nowrap"
-          >
-            <Plus className="w-3 h-3" />
-            Save
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
-            aria-label="Close color panel"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+    <div className="w-full text-slate-100 flex flex-col space-y-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-slate-400">HSB Wheel & Swatches</span>
+        <button
+          type="button"
+          onClick={() => onSaveToPalette(color)}
+          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1 whitespace-nowrap"
+        >
+          <Plus className="w-3 h-3" />
+          Save to Palette
+        </button>
       </div>
 
-      <div className="p-3.5 overflow-y-auto space-y-3.5">
+      <div className="space-y-3.5">
         <div className="flex items-center justify-center relative">
           <canvas
             ref={wheelCanvasRef}

@@ -20,6 +20,7 @@ import {
   SvgAssetLayer,
   TextLayer,
 } from '../types/studio';
+import { buildSvgMetadataXml } from '../utils/exportMetadata';
 import {
   ensureAllDocumentImagesLoaded,
   renderBrushStroke,
@@ -632,8 +633,10 @@ export function compileDocumentToSvgString(doc: DesignDocument): string {
     if (node) body.push(node);
   });
 
+  const metaXml = buildSvgMetadataXml(doc);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${doc.width}" height="${doc.height}" viewBox="0 0 ${doc.width} ${doc.height}">
+  ${metaXml}
   <defs>${defs.join('\n')}</defs>
   ${body.join('\n  ')}
 </svg>`;

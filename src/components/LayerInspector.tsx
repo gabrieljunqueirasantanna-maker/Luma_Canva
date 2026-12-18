@@ -32,18 +32,9 @@ import {
   Ungroup,
 } from 'lucide-react';
 import { LayoutGrid, Pipette, Plus, Sparkles } from 'lucide-react';
-import {
-  BUNDLED_OPEN_SOURCE_FONTS,
-  FONT_GROUP_CATEGORIES,
-  ensureOpenSourceFontLoaded,
-} from '../data/fonts';
-import {
-  AssetAttributionInfo,
-  getBadgeColorClasses,
-  getCustomFontAttribution,
-  getOpenSourceFontAttribution,
-} from '../data/attributions';
+import { AssetAttributionInfo } from '../data/attributions';
 import { AttributionModal } from './AttributionModal';
+import { FontPickerControl } from './FontPickerControl';
 import {
   isTransparentPaint,
   paintFillFallbackColor,
@@ -59,11 +50,14 @@ import {
   DEFAULT_LAYER_ANIMATION,
 } from '../engine/presentationEngine';
 import { applySvgRecoloring, extractSvgColors } from '../engine/svgUtils';
+import { CLIPART_ANIMATION_OPTIONS } from '../engine/clipartAnim';
 import {
   BLEND_MODES,
   BlendMode,
   ChartKind,
   ChartLayer,
+  ClipartAnimationKind,
+  ClipartAnimationSpec,
   CustomFontRecord,
   DEFAULT_FILTERS,
   FrameLayer,
@@ -79,6 +73,7 @@ import {
   SvgAssetLayer,
   TextEffectKind,
   TextEffectSpec,
+  VideoLayer,
 } from '../types/studio';
 import { AssetAnimationEditor } from './AnimationPickerPanel';
 import { ColorGradientPicker, PaintSlotControl } from './ColorGradientPicker';
@@ -321,38 +316,14 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               </div>
 
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-xs font-semibold text-slate-700">Font Family</label>
-                  {(() => {
-                    const matchedCustom = customFonts.find((cf) => cf.family === layer.fontFamily);
-                    const matchedOs = BUNDLED_OPEN_SOURCE_FONTS.find(
-                      (f) => f.family === layer.fontFamily
-                    );
-                    const fontAttr = matchedCustom
-                      ? getCustomFontAttribution(matchedCustom)
-                      : matchedOs
-                      ? getOpenSourceFontAttribution(matchedOs)
-                      : null;
-                    if (!fontAttr) return null;
-                    return (
-                      <button
-                        type="button"
-                        onClick={() => setInspectorAttribution(fontAttr)}
-                        title={`${fontAttr.licenseName} — Click for license details`}
-                        className={`px-1.5 py-0.5 rounded-md border text-[9px] font-bold leading-none transition-colors ${getBadgeColorClasses(
-                          fontAttr.shortBadge
-                        )}`}
-                      >
-                        {fontAttr.shortBadge}
-                      </button>
-                    );
-                  })()}
-                </div>
-                <select
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Font Family
+                </label>
+                <FontPickerControl
                   value={layer.fontFamily}
-                  onChange={(e) => {
-                    const nextFamily = e.target.value;
-                    ensureOpenSourceFontLoaded(nextFamily);
+                  customFonts={customFonts}
+                  onOpenAttribution={(info) => setInspectorAttribution(info)}
+                  onChange={(nextFamily) => {
                     onUpdate(
                       {
                         fontFamily: nextFamily,
@@ -363,31 +334,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                       true
                     );
                   }}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900"
-                >
-                  {customFonts.length > 0 && (
-                    <optgroup label="Uploaded Custom Fonts">
-                      {customFonts.map((cf) => (
-                        <option key={cf.id} value={cf.family}>
-                          {cf.family}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {FONT_GROUP_CATEGORIES.slice(1).map((cat) => {
-                    const groupFonts = BUNDLED_OPEN_SOURCE_FONTS.filter((f) => f.category === cat);
-                    if (groupFonts.length === 0) return null;
-                    return (
-                      <optgroup key={cat} label={`${cat} (${groupFonts.length})`}>
-                        {groupFonts.map((f) => (
-                          <option key={f.family} value={f.family}>
-                            {f.family}
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
-                </select>
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1075,6 +1022,274 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                   }
                   onChange={applyToTarget}
                 />
+
+                {/* Clipart Animation Preset & Speed */}
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                      Clipart Motion Loop
+                    </span>
+                    <span className="text-[11px] font-medium text-blue-700">
+                      {CLIPART_ANIMATION_OPTIONS.find(
+                        (o) => o.id === (layer.clipartAnim?.kind ?? 'none')
+                      )?.label ?? 'Static'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1">
+                    {CLIPART_ANIMATION_OPTIONS.map((opt) => {
+                      const active = (layer.clipartAnim?.kind ?? 'none') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            const nextAnim: ClipartAnimationSpec | undefined =
+                              opt.id === 'none'
+                                ? undefined
+                                : { kind: opt.id as ClipartAnimationKind, speed: layer.clipartAnim?.speed ?? 1 };
+                            onUpdate({ clipartAnim: nextAnim } as Partial<SvgAssetLayer>, true);
+                          }}
+                          title={opt.desc}
+                          className={`min-h-[34px] px-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                            active
+                              ? 'border-blue-600 bg-blue-600 text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {layer.clipartAnim && layer.clipartAnim.kind !== 'none' && (
+                    <div>
+                      <div className="flex justify-between text-xs text-slate-600 mb-1">
+                        <span>Motion Speed</span>
+                        <span className="font-mono tabular-nums">
+                          {(layer.clipartAnim.speed ?? 1).toFixed(1)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={2.2}
+                        step={0.1}
+                        value={layer.clipartAnim.speed ?? 1}
+                        onChange={(e) =>
+                          onUpdate(
+                            {
+                              clipartAnim: {
+                                kind: layer.clipartAnim!.kind,
+                                speed: Number(e.target.value),
+                              },
+                            } as Partial<SvgAssetLayer>,
+                            false
+                          )
+                        }
+                        onMouseUp={() =>
+                          onUpdate({ clipartAnim: layer.clipartAnim } as Partial<SvgAssetLayer>, true)
+                        }
+                        onTouchEnd={() =>
+                          onUpdate({ clipartAnim: layer.clipartAnim } as Partial<SvgAssetLayer>, true)
+                        }
+                        className="w-full"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {layer.type === 'video' && (() => {
+            const vLayer = layer as VideoLayer;
+            const totalDur = Math.max(0.5, vLayer.durationSec || 4);
+            const trimStart = Math.max(0, Math.min(totalDur - 0.5, vLayer.trimStartSec ?? 0));
+            const trimEnd = Math.max(trimStart + 0.5, Math.min(totalDur, vLayer.trimEndSec ?? totalDur));
+            const activeClipDur = Math.max(0.5, trimEnd - trimStart);
+            return (
+              <div className="space-y-3.5">
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800">Video Clip Controls</span>
+                    <span className="font-mono text-[11px] tabular-nums text-slate-600">
+                      {activeClipDur.toFixed(1)}s / {totalDur.toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdate({ playing: !(vLayer.playing !== false) } as Partial<VideoLayer>, true)
+                      }
+                      className={`min-h-[38px] rounded-xl border text-xs font-semibold flex items-center justify-center gap-1 ${
+                        vLayer.playing !== false
+                          ? 'border-blue-600 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-700'
+                      }`}
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {vLayer.playing !== false ? 'Playing' : 'Paused'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdate({ muted: !vLayer.muted } as Partial<VideoLayer>, true)
+                      }
+                      className={`min-h-[38px] rounded-xl border text-xs font-semibold ${
+                        vLayer.muted !== false
+                          ? 'border-slate-200 bg-white text-slate-700'
+                          : 'border-emerald-600 bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      {vLayer.muted !== false ? 'Muted' : 'Sound On'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdate({ loop: vLayer.loop === false } as Partial<VideoLayer>, true)
+                      }
+                      className={`min-h-[38px] rounded-xl border text-xs font-semibold ${
+                        vLayer.loop !== false
+                          ? 'border-blue-600 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-700'
+                      }`}
+                    >
+                      {vLayer.loop !== false ? 'Loop On' : 'Loop Off'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onUpdate({ flipX: !vLayer.flipX }, true)}
+                    className={`min-h-[40px] rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold ${
+                      vLayer.flipX
+                        ? 'border-blue-600 bg-blue-50 text-blue-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <FlipHorizontal className="w-4 h-4" /> Flip H
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdate({ flipY: !vLayer.flipY }, true)}
+                    className={`min-h-[40px] rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold ${
+                      vLayer.flipY
+                        ? 'border-blue-600 bg-blue-50 text-blue-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <FlipVertical className="w-4 h-4" /> Flip V
+                  </button>
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-xs text-slate-600 mb-1">
+                    <span>Corner Radius</span>
+                    <span className="font-mono tabular-nums">{vLayer.cornerRadius}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={80}
+                    value={vLayer.cornerRadius}
+                    onChange={(e) =>
+                      onUpdate({ cornerRadius: Number(e.target.value) } as Partial<VideoLayer>, false)
+                    }
+                    onMouseUp={(e) =>
+                      onUpdate(
+                        { cornerRadius: Number((e.target as HTMLInputElement).value) } as Partial<VideoLayer>,
+                        true
+                      )
+                    }
+                    onTouchEnd={(e) =>
+                      onUpdate(
+                        { cornerRadius: Number((e.target as HTMLInputElement).value) } as Partial<VideoLayer>,
+                        true
+                      )
+                    }
+                    className="w-full"
+                  />
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex justify-between text-xs text-slate-700">
+                    <span className="font-semibold">Trim Clip</span>
+                    <span className="font-mono text-[11px] tabular-nums">
+                      {trimStart.toFixed(1)}s – {trimEnd.toFixed(1)}s
+                    </span>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[11px] text-slate-600 mb-0.5">
+                      <span>Trim Start</span>
+                      <span className="font-mono tabular-nums">{trimStart.toFixed(1)}s</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, Number((trimEnd - 0.5).toFixed(1)))}
+                      step={0.1}
+                      value={trimStart}
+                      onChange={(e) =>
+                        onUpdate(
+                          { trimStartSec: Number(e.target.value) } as Partial<VideoLayer>,
+                          false
+                        )
+                      }
+                      onMouseUp={(e) =>
+                        onUpdate(
+                          { trimStartSec: Number((e.target as HTMLInputElement).value) } as Partial<VideoLayer>,
+                          true
+                        )
+                      }
+                      onTouchEnd={(e) =>
+                        onUpdate(
+                          { trimStartSec: Number((e.target as HTMLInputElement).value) } as Partial<VideoLayer>,
+                          true
+                        )
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[11px] text-slate-600 mb-0.5">
+                      <span>Trim End</span>
+                      <span className="font-mono tabular-nums">{trimEnd.toFixed(1)}s</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={Number(Math.min(totalDur, trimStart + 0.5).toFixed(1))}
+                      max={Number(totalDur.toFixed(1))}
+                      step={0.1}
+                      value={trimEnd}
+                      onChange={(e) =>
+                        onUpdate(
+                          { trimEndSec: Number(e.target.value) } as Partial<VideoLayer>,
+                          false
+                        )
+                      }
+                      onMouseUp={(e) =>
+                        onUpdate(
+                          { trimEndSec: Number((e.target as HTMLInputElement).value) } as Partial<VideoLayer>,
+                          true
+                        )
+                      }
+                      onTouchEnd={(e) =>
+                        onUpdate(
+                          { trimEndSec: Number((e.target as HTMLInputElement).value) } as Partial<VideoLayer>,
+                          true
+                        )
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <p className="text-[10.5px] text-slate-500">
+                    When exporting MP4, slides containing video automatically match the longer of the slide clip duration or per-slide duration.
+                  </p>
+                </div>
               </div>
             );
           })()}

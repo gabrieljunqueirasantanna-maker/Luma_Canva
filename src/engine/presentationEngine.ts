@@ -1451,7 +1451,8 @@ export function drawLayerWithFrameTransform(
   ctx: CanvasRenderingContext2D,
   layer: LayerItem,
   tf: LayerFrameTransform,
-  onAsyncImageLoad?: () => void
+  onAsyncImageLoad?: () => void,
+  animTimeMs = 0
 ): void {
   if (!tf.visible || (tf.opacityMul <= 0.004 && tf.blockOverlayProgress === null)) return;
   const cx = layer.x + layer.width / 2;
@@ -1508,7 +1509,7 @@ export function drawLayerWithFrameTransform(
 
     const adjustedLayer: LayerItem =
       tf.opacityMul >= 0.999 ? layer : { ...layer, opacity: layer.opacity * tf.opacityMul };
-    drawLayer(ctx, adjustedLayer, onAsyncImageLoad);
+    drawLayer(ctx, adjustedLayer, onAsyncImageLoad, animTimeMs);
     ctx.restore();
   } else if (tf.clipFraction === null) {
     if (tf.extraBlurPx > 0.2 && typeof ctx.filter === 'string') {
@@ -1516,7 +1517,7 @@ export function drawLayerWithFrameTransform(
     }
     const adjustedLayer: LayerItem =
       tf.opacityMul >= 0.999 ? layer : { ...layer, opacity: layer.opacity * tf.opacityMul };
-    drawLayer(ctx, adjustedLayer, onAsyncImageLoad);
+    drawLayer(ctx, adjustedLayer, onAsyncImageLoad, animTimeMs);
   }
 
   // Block curtain sweep overlay (Canva Block effect)
@@ -1609,7 +1610,122 @@ export function renderAnimatedSlideToCanvas(
   const scheduleMap = new Map<string, ScheduledLayerTimeline>();
   schedule.forEach((s) => scheduleMap.set(s.layerId, s));
 
-  for (const layer of page.layers) {
+  const getLayerFrameTransform = (item: LayerItem): LayerFrameTransform | null => {
+    if (!item.visible || item.opacity <= 0) return null;
+    const sched = scheduleMap.get(item.id);
+    if (!sched) {
+      return {
+        visible: true,
+        opacityMul: 1,
+        dx: 0,
+        dy: 0,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        rotDeg: 0,
+        extraBlurPx: 0,
+        clipFraction: null,
+        clipDir: 'right',
+        clipToLayerBounds: false,
+        irisFraction: null,
+        blockOverlayProgress: null,
+        cursorGlintFraction: null,
+        hologramScanProgress: null,
+      };
+    }
+    if (interactiveClickBuilds && sched.requiredClickStep > currentClickStep) {
+      return null;
+    }
+    let localElapsedMs = elapsedMs - sched.startOffsetMs;
+    if (interactiveClickBuilds && sched.requiredClickStep > 0) {
+      if (sched.requiredClickStep < currentClickStep) {
+        localElapsedMs = Math.max(sched.anim.durationMs + elapsedMs * 0.25, sched.anim.durationMs + 250);
+      } else {
+        localElapsedMs = elapsedMs - clickStepStartMs - sched.startOffsetMs;
+      }
+    }
+    return computeAnimatedLayerFrameState(
+      item,
+      sched.anim,
+      localElapsedMs,
+      docWidth,
+      docHeight,
+      exitElapsedMs
+    );
+  };
+
+  for (let i = 0; i < page.layers.length; i++) {
+    const layer = page.layers[i];
+    const nextClipped: LayerItem[] = [];
+    let j = i + 1;
+    while (j < page.layers.length && page.layers[j].clippedToPrevious) {
+      nextClipped.push(page.layers[j]);
+      j++;
+    }
+
+    if (nextClipped.length > 0 && layer.type !== 'adjustment') {
+      const baseTf = getLayerFrameTransform(layer);
+      if (baseTf && baseTf.visible && baseTf.opacityMul > 0.002) {
+        const offW = Math.max(1, Math.round(docWidth));
+        const offH = Math.max(1, Math.round(docHeight));
+        const groupCanvas = document.createElement('canvas');
+        groupCanvas.width = offW;
+        groupCanvas.height = offH;
+        const gctx = groupCanvas.getContext('2d');
+        const baseAlphaCanvas = document.createElement('canvas');
+        baseAlphaCanvas.width = offW;
+        baseAlphaCanvas.height = offH;
+        const bactx = baseAlphaCanvas.getContext('2d');
+        const clipCanvas = document.createElement('canvas');
+        clipCanvas.width = offW;
+        clipCanvas.height = offH;
+        const cctx = clipCanvas.getContext('2d');
+
+        if (gctx && bactx && cctx) {
+          drawLayerWithFrameTransform(gctx, layer, baseTf, onAsyncImageLoad);
+          bactx.drawImage(groupCanvas, 0, 0);
+
+          for (const clipped of nextClipped) {
+            if (!clipped.visible || clipped.opacity <= 0) continue;
+            if (clipped.type === 'adjustment') {
+              applyAdjustmentLayerToContext(
+                gctx,
+                offW,
+                offH,
+                clipped as AdjustmentLayer,
+                null
+              );
+              continue;
+            }
+            const clippedSched = scheduleMap.get(clipped.id);
+            const childTf =
+              clippedSched && clippedSched.anim.enter !== 'none'
+                ? getLayerFrameTransform(clipped)
+                : baseTf;
+            if (!childTf || !childTf.visible || childTf.opacityMul <= 0.002) continue;
+
+            cctx.clearRect(0, 0, offW, offH);
+            cctx.drawImage(groupCanvas, 0, 0);
+            drawLayerWithFrameTransform(cctx, clipped, childTf, onAsyncImageLoad);
+
+            cctx.save();
+            cctx.globalCompositeOperation = 'destination-in';
+            cctx.drawImage(baseAlphaCanvas, 0, 0);
+            cctx.restore();
+
+            gctx.clearRect(0, 0, offW, offH);
+            gctx.drawImage(clipCanvas, 0, 0);
+          }
+
+          ctx.save();
+          ctx.drawImage(groupCanvas, 0, 0, docWidth, docHeight);
+          ctx.restore();
+        }
+      }
+      i = j - 1;
+      continue;
+    }
+
     if (!layer.visible || layer.opacity <= 0) continue;
     if (layer.type === 'adjustment') {
       const adj = layer as AdjustmentLayer;
@@ -1628,36 +1744,9 @@ export function renderAnimatedSlideToCanvas(
       continue;
     }
 
-    const sched = scheduleMap.get(layer.id);
-    if (!sched) {
-      drawLayer(ctx, layer, onAsyncImageLoad);
-      continue;
-    }
-
-    if (interactiveClickBuilds && sched.requiredClickStep > currentClickStep) {
-      continue;
-    }
-
-    let localElapsedMs = elapsedMs - sched.startOffsetMs;
-    if (interactiveClickBuilds && sched.requiredClickStep > 0) {
-      if (sched.requiredClickStep < currentClickStep) {
-        // Already revealed in an earlier click step: enter is settled, run emphasis smoothly
-        localElapsedMs = Math.max(sched.anim.durationMs + elapsedMs * 0.25, sched.anim.durationMs + 250);
-      } else {
-        // Active click step
-        localElapsedMs = elapsedMs - clickStepStartMs - sched.startOffsetMs;
-      }
-    }
-
-    const tf = computeAnimatedLayerFrameState(
-      layer,
-      sched.anim,
-      localElapsedMs,
-      docWidth,
-      docHeight,
-      exitElapsedMs
-    );
-    drawLayerWithFrameTransform(ctx, layer, tf, onAsyncImageLoad);
+    const tf = getLayerFrameTransform(layer);
+    if (!tf || !tf.visible) continue;
+    drawLayerWithFrameTransform(ctx, layer, tf, onAsyncImageLoad, elapsedMs);
   }
 }
 

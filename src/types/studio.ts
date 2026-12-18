@@ -228,7 +228,8 @@ export interface BaseLayer {
     | 'frame'
     | 'chart'
     | 'raster'
-    | 'adjustment';
+    | 'adjustment'
+    | 'video';
   x: number;
   y: number;
   width: number;
@@ -288,6 +289,21 @@ export interface ImageLayer extends BaseLayer {
   };
 }
 
+export type ClipartAnimationKind =
+  | 'none'
+  | 'bob'
+  | 'spin'
+  | 'wiggle'
+  | 'pulse'
+  | 'bounce'
+  | 'sparkle'
+  | 'sway';
+
+export interface ClipartAnimationSpec {
+  kind: ClipartAnimationKind;
+  speed?: number; // 0.4..2.5 (1 default)
+}
+
 export interface SvgAssetLayer extends BaseLayer {
   type: 'svg';
   svgMarkup: string;
@@ -297,6 +313,25 @@ export interface SvgAssetLayer extends BaseLayer {
   paintMap?: Record<string, PaintFill>;
   monochromePaint?: PaintFill | null;
   filters: ImageFilters;
+  clipartAnim?: ClipartAnimationSpec;
+}
+
+export interface VideoLayer extends BaseLayer {
+  type: 'video';
+  mediaId: string;
+  srcUrl?: string;
+  posterDataUrl?: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  durationSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+  volume: number;
+  muted: boolean;
+  loop: boolean;
+  playing?: boolean;
+  filters: ImageFilters;
+  cornerRadius: number;
 }
 
 export type ShapeKind =
@@ -548,12 +583,27 @@ export type LayerItem =
   | ChartLayer
   | RasterLayer
   | AdjustmentLayer
+  | VideoLayer
   | GroupLayer;
 
 export interface CanvasGuide {
   id: string;
   axis: 'x' | 'y';
   pos: number; // document coordinate
+}
+
+export interface ProjectAttributionEntry {
+  id: string;
+  title: string;
+  assetKind: string;
+  author: string;
+  sourceName: string;
+  sourceUrl: string;
+  licenseBadge: string;
+  licenseName: string;
+  licenseUrl: string;
+  creditLine: string;
+  addedAt: number;
 }
 
 export interface DesignPage {
@@ -584,6 +634,7 @@ export interface DesignDocument {
   pageAnimationPresetId?: PageAnimationPresetId;
   pages?: DesignPage[];
   activePageIndex?: number;
+  attributions?: ProjectAttributionEntry[];
   updatedAt: number;
   thumbnailDataUrl?: string;
 }
@@ -617,7 +668,7 @@ export interface SavedPalette {
   gradients: GradientSpec[];
 }
 
-export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'svg' | 'pdf' | 'docx' | 'pptx' | 'json';
+export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'svg' | 'pdf' | 'docx' | 'pptx' | 'mp4' | 'json';
 
 export interface OnlineAssetResult {
   id: string;

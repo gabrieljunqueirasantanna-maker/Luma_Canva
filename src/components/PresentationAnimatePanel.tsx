@@ -349,11 +349,11 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
   return (
     <aside
       className={`w-full lg:w-[350px] ${
-        mobileCollapsed ? 'h-auto' : 'h-[36dvh] max-h-[320px]'
-      } lg:h-auto lg:max-h-none bg-[#101622] border-t lg:border-t-0 lg:border-l border-slate-800 flex flex-col shrink-0 z-20 text-slate-100`}
+        mobileCollapsed ? 'h-auto' : 'h-[60dvh] max-h-[640px]'
+      } lg:h-auto lg:max-h-none bg-[#101622] border-t lg:border-t-0 lg:border-l border-slate-800 flex flex-col shrink-0 z-20 text-slate-100 touch-pan-y`}
     >
       {/* Studio Header */}
-      <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+      <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center shrink-0">
             <Wand2 className="w-3.5 h-3.5 text-blue-400" />
@@ -413,14 +413,14 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
       </div>
 
       {/* Multi-Select & Element Selector Bar */}
-      <div className="px-3 py-1.5 border-b border-slate-800/80 bg-slate-950/40 space-y-1.5 shrink-0">
+      <div className="px-3 py-1 border-b border-slate-800/80 bg-slate-950/40 space-y-1 shrink-0">
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1 overflow-x-auto">
             <button
               type="button"
               onClick={onToggleMultiSelect}
               aria-pressed={multiSelect}
-              className={`min-h-[32px] px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
+              className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
                 multiSelect
                   ? 'bg-blue-600/25 border-blue-500 text-blue-200'
                   : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
@@ -433,7 +433,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
             <button
               type="button"
               onClick={onSelectAll}
-              className="min-h-[32px] px-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[11px] font-semibold text-slate-200 whitespace-nowrap shrink-0"
+              className="min-h-[30px] px-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[11px] font-semibold text-slate-200 whitespace-nowrap shrink-0"
             >
               All ({visualLayers.length})
             </button>
@@ -444,7 +444,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
                 setMobileCollapsed(false);
               }}
               aria-pressed={tab === 'select' && !mobileCollapsed}
-              className={`min-h-[32px] px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
+              className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
                 tab === 'select' && !mobileCollapsed
                   ? 'bg-blue-600/25 border-blue-500 text-blue-200'
                   : 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800'
@@ -458,7 +458,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
               <button
                 type="button"
                 onClick={onClearSelection}
-                className="min-h-[32px] px-2 rounded-lg text-[11px] font-medium text-slate-400 hover:text-white whitespace-nowrap shrink-0"
+                className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-slate-400 hover:text-white whitespace-nowrap shrink-0"
               >
                 Clear
               </button>
@@ -471,7 +471,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
               onClick={() =>
                 patchTargetAnimations(() => ({ ...DEFAULT_LAYER_ANIMATION }), false, true)
               }
-              className="min-h-[32px] px-2 rounded-lg border border-slate-800 hover:bg-slate-800 text-[10px] font-medium text-slate-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+              className="min-h-[30px] px-2 rounded-lg border border-slate-800 hover:bg-slate-800 text-[10px] font-medium text-slate-300 flex items-center gap-1 whitespace-nowrap shrink-0"
               title="Clear animations from selected elements"
             >
               <RotateCcw className="w-3 h-3" />
@@ -498,7 +498,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
                   key={layer.id}
                   type="button"
                   onClick={() => handleChipClick(layer.id)}
-                  className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                  className={`min-h-[28px] px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                     isSel
                       ? 'bg-blue-600/25 border-blue-500 text-white'
                       : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-600'
@@ -521,12 +521,12 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
       </div>
 
       {/* Mode Sub-Tabs */}
-      <div className={`${mobileCollapsed ? 'hidden lg:block' : 'block'} px-3 pt-2 pb-1 shrink-0`}>
+      <div className={`${mobileCollapsed ? 'hidden lg:block' : 'block'} px-3 pt-1.5 pb-1 shrink-0`}>
         <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800">
           <button
             type="button"
             onClick={() => setTab('select')}
-            className={`min-h-[34px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'select' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -536,7 +536,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
           <button
             type="button"
             onClick={() => setTab('effects')}
-            className={`min-h-[34px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'effects' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -546,7 +546,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
           <button
             type="button"
             onClick={() => setTab('offset')}
-            className={`min-h-[34px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'offset' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -556,7 +556,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
           <button
             type="button"
             onClick={() => setTab('presets')}
-            className={`min-h-[34px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'presets' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -570,7 +570,7 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
       <div
         className={`${
           mobileCollapsed ? 'hidden lg:block' : 'block'
-        } flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3.5`}
+        } flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain px-3 py-2 space-y-3`}
       >
         {tab === 'select' && (
           <>

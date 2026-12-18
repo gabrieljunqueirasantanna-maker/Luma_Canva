@@ -164,14 +164,14 @@ function getToolBleedMeta(
     case 'smudge':
       return {
         key: 'smudgeSampleAll',
-        checked: brush.smudgeSampleAll !== false,
-        hint: 'When ON, smudge pulls colors from all visible layers onto the active layer.',
+        checked: Boolean(brush.smudgeSampleAll),
+        hint: 'When ON, smudge pulls colors from other visible layers onto the active layer.',
         supportsMix: false,
       };
     case 'blur':
       return {
         key: 'blurSampleAll',
-        checked: brush.blurSampleAll !== false,
+        checked: Boolean(brush.blurSampleAll),
         hint: 'When ON, blur softens across colors visible on underlying layers.',
         supportsMix: false,
       };

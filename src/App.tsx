@@ -37,7 +37,12 @@ import {
   X,
 } from 'lucide-react';
 import { AnimationEditorModal } from './components/AnimationEditorModal';
-import { CanvasViewport, DrawToolSettings, LayerPatchItem } from './components/CanvasViewport';
+import {
+  CanvasViewport,
+  CroppedBleedLayerPayload,
+  DrawToolSettings,
+  LayerPatchItem,
+} from './components/CanvasViewport';
 import { CropModal } from './components/CropModal';
 import { CutoutModal } from './components/CutoutModal';
 import { ExpertAdjustmentsPanel } from './components/ExpertAdjustmentsPanel';
@@ -69,6 +74,8 @@ import {
   TemplatesPanel,
   TextPanel,
 } from './components/ToolPanels';
+import { AttributionProvider } from './context/AttributionContext';
+import { AssetAttributionInfo } from './data/attributions';
 import { fileToDataUrl, registerFontFace } from './data/fonts';
 import { DEFAULT_PALETTES, extractDocumentPalette } from './data/palettes';
 import { BUILTIN_TEMPLATES, cloneTemplateLayers } from './data/templates';
@@ -77,6 +84,7 @@ import {
   ensureAllDocumentImagesLoaded,
   fitTextLayerHeight,
   measureTextLayerHeight,
+  primeCanvasDataUrlCache,
   renderDocumentThumbnail,
 } from './engine/canvasRenderer';
 import { createChartLayer } from './engine/chartsData';
@@ -94,6 +102,7 @@ import {
   featherSelection,
   getLiveBufferCanvas,
   invertSelection,
+  peekLiveBufferCanvas,
   PixelSelectionState,
   setLiveBufferCanvas,
 } from './engine/expertPixelEngine';
@@ -114,7 +123,13 @@ import {
 import { smartReflowDocument } from './engine/smartReflowEngine';
 import { applyStudioStyleToDocument, StudioStylePreset } from './engine/stylesEngine';
 import { getSvgDimensions } from './engine/svgUtils';
+import { probeAndStoreVideoFile } from './engine/videoCache';
 import { colorsEqual } from './utils/color';
+import {
+  AttributionPlacement,
+  buildProjectAttributionEntry,
+  createMagicAttributionTextLayer,
+} from './utils/magicAttribution';
 import {
   ActiveEditorKind,
   loadSessionDocument,
@@ -148,6 +163,7 @@ import {
   CanvasGuide,
   ChannelVisibilityState,
   ChartKind,
+  ClipartAnimationSpec,
   CustomBrushPreset,
   CustomFontRecord,
   DEFAULT_FILTERS,
@@ -173,6 +189,7 @@ import {
   SymmetryRulerConfig,
   TemplatePreset,
   TextLayer,
+  VideoLayer,
 } from './types/studio';
 import { useBackHandler } from './utils/backStack';
 
@@ -430,6 +447,9 @@ export default function App() {
   const viewportCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const getViewportCanvas = useCallback(() => viewportCanvasRef.current, []);
+  const handleExportCanvasRef = useCallback((c: HTMLCanvasElement | null) => {
+    viewportCanvasRef.current = c;
+  }, []);
 
   // Automatically sync dark studio theme when Expert Mode is active inside editor
   useEffect(() => {
@@ -1245,7 +1265,7 @@ export default function App() {
     setMobileSheet(null);
   };
 
-  const addSvgLayer = (svgMarkup: string, title: string) => {
+  const addSvgLayer = (svgMarkup: string, title: string, clipartAnim?: ClipartAnimationSpec) => {
     const dims = getSvgDimensions(svgMarkup);
     const targetMax = Math.round(Math.min(doc.width, doc.height) * 0.34);
     const scale = targetMax / Math.max(dims.width, dims.height, 1);
@@ -1272,6 +1292,7 @@ export default function App() {
       colorMap: {},
       monochromeTint: null,
       filters: { ...DEFAULT_FILTERS },
+      ...(clipartAnim && clipartAnim.kind !== 'none' ? { clipartAnim } : {}),
     };
     commitDocChange((prev) => ({ ...prev, layers: [...prev.layers, layer] }));
     setSelectedLayerId(layer.id);
@@ -1307,6 +1328,56 @@ export default function App() {
       filters: { ...DEFAULT_FILTERS },
       cornerRadius: 0,
       crop: { x: 0, y: 0, w: 1, h: 1 },
+    };
+    commitDocChange((prev) => ({ ...prev, layers: [...prev.layers, layer] }));
+    setSelectedLayerId(layer.id);
+    setDrawSettings((s) => ({ ...s, active: false }));
+    setMobileSheet(null);
+  };
+
+  const addVideoLayer = (
+    payload: {
+      mediaId: string;
+      durationSec: number;
+      naturalWidth: number;
+      naturalHeight: number;
+      posterDataUrl: string;
+    },
+    title: string
+  ) => {
+    const targetMax = Math.round(Math.min(doc.width, doc.height) * 0.64);
+    const scale = targetMax / Math.max(payload.naturalWidth, payload.naturalHeight, 1);
+    const w = Math.max(120, Math.round(payload.naturalWidth * scale));
+    const h = Math.max(90, Math.round(payload.naturalHeight * scale));
+    const layer: VideoLayer = {
+      id: `layer-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: title,
+      type: 'video',
+      x: Math.round((doc.width - w) / 2),
+      y: Math.round((doc.height - h) / 2),
+      width: w,
+      height: h,
+      rotation: 0,
+      flipX: false,
+      flipY: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      visible: true,
+      locked: false,
+      mask: 'none',
+      mediaId: payload.mediaId,
+      posterDataUrl: payload.posterDataUrl,
+      naturalWidth: payload.naturalWidth,
+      naturalHeight: payload.naturalHeight,
+      durationSec: payload.durationSec,
+      trimStartSec: 0,
+      trimEndSec: payload.durationSec,
+      volume: 1,
+      muted: true,
+      loop: true,
+      playing: true,
+      cornerRadius: 0,
+      filters: { ...DEFAULT_FILTERS },
     };
     commitDocChange((prev) => ({ ...prev, layers: [...prev.layers, layer] }));
     setSelectedLayerId(layer.id);
@@ -1388,10 +1459,22 @@ export default function App() {
 
   const handleUploadFiles = async (files: FileList) => {
     for (const file of Array.from(files)) {
-      if (file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg')) {
+      const lowerName = file.name.toLowerCase();
+      if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
         const text = await file.text();
         if (text.includes('<svg')) {
           addSvgLayer(text, file.name.replace(/\.svg$/i, ''));
+        }
+      } else if (
+        file.type.startsWith('video/') ||
+        /\.(mp4|webm|mov|m4v|mkv)$/i.test(lowerName)
+      ) {
+        try {
+          const payload = await probeAndStoreVideoFile(file);
+          addVideoLayer(payload, file.name.replace(/\.[^.]+$/, ''));
+          showToast('Video added to canvas');
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Could not load video file');
         }
       } else if (file.type.startsWith('image/')) {
         const dataUrl = await fileToDataUrl(file);
@@ -2281,7 +2364,16 @@ export default function App() {
   );
   useBackHandler(!!eyedropperCallback, () => setEyedropperCallback(null), 25);
   useBackHandler(multiSelectMode, () => setMultiSelectMode(false), 20);
-  useBackHandler(selectedLayerIds.length > 0, () => setSelectedLayerId(null), 10);
+  useBackHandler(selectedLayerIds.length > 0, () => setSelectedLayerId(null), 15);
+  useBackHandler(
+    viewScreen === 'editor' && studioMode === 'expert',
+    () => {
+      setStudioMode('design');
+      setExpertPanel('none');
+    },
+    12
+  );
+  useBackHandler(viewScreen === 'editor', handleGoHome, 10);
 
   useEffect(() => {
     if (selectedLayers.length === 0 && nudgeOpen) {
@@ -2769,13 +2861,12 @@ export default function App() {
       if (isMask) {
         const layer = docRef.current.layers.find((l) => l.id === layerId);
         if (!layer?.layerMask) return;
-        const curBuf = getLiveBufferCanvas(
-          `mask:${layerId}`,
-          Math.round(layer.width),
-          Math.round(layer.height),
-          dataUrl
-        );
-        setLiveBufferCanvas(`mask:${layerId}`, curBuf, dataUrl, false);
+        const key = `mask:${layerId}`;
+        const curBuf =
+          peekLiveBufferCanvas(key) ??
+          getLiveBufferCanvas(key, Math.round(layer.width), Math.round(layer.height), dataUrl);
+        primeCanvasDataUrlCache(dataUrl, curBuf);
+        setLiveBufferCanvas(key, curBuf, dataUrl, false);
         handleUpdateLayer(
           layerId,
           { layerMask: { ...layer.layerMask, dataUrl } },
@@ -2784,18 +2875,106 @@ export default function App() {
       } else {
         const layer = docRef.current.layers.find((l) => l.id === layerId);
         if (layer?.type === 'raster') {
-          const curBuf = getLiveBufferCanvas(
-            `raster:${layerId}`,
-            layer.naturalWidth || layer.width,
-            layer.naturalHeight || layer.height,
-            dataUrl
-          );
-          setLiveBufferCanvas(`raster:${layerId}`, curBuf, dataUrl, false);
+          const key = `raster:${layerId}`;
+          const curBuf =
+            peekLiveBufferCanvas(key) ??
+            getLiveBufferCanvas(
+              key,
+              layer.naturalWidth || layer.width,
+              layer.naturalHeight || layer.height,
+              dataUrl
+            );
+          primeCanvasDataUrlCache(dataUrl, curBuf);
+          setLiveBufferCanvas(key, curBuf, dataUrl, false);
           handleUpdateLayer(layerId, { srcDataUrl: dataUrl } as Partial<RasterLayer>, true);
         }
       }
     },
     [handleUpdateLayer]
+  );
+
+  const handleCommitExpertBleedLayer = useCallback(
+    (payload: CroppedBleedLayerPayload): string | null => {
+      const safeW = Math.max(1, Math.round(payload.width));
+      const safeH = Math.max(1, Math.round(payload.height));
+      const curDoc = docRef.current;
+
+      if (payload.replaceLayerId) {
+        const existing = curDoc.layers.find(
+          (l): l is RasterLayer => l.id === payload.replaceLayerId && l.type === 'raster'
+        );
+        if (existing) {
+          const key = `raster:${existing.id}`;
+          primeCanvasDataUrlCache(payload.dataUrl, payload.canvas);
+          setLiveBufferCanvas(key, payload.canvas, payload.dataUrl, false);
+          commitDocChange(
+            (prev) => ({
+              ...prev,
+              layers: prev.layers.map((l) =>
+                l.id === existing.id
+                  ? ({
+                      ...l,
+                      x: payload.x,
+                      y: payload.y,
+                      width: safeW,
+                      height: safeH,
+                      naturalWidth: safeW,
+                      naturalHeight: safeH,
+                      rotation: 0,
+                      flipX: false,
+                      flipY: false,
+                      perspectiveOffsets: undefined,
+                      srcDataUrl: payload.dataUrl,
+                    } as RasterLayer)
+                  : l
+              ),
+            }),
+            true
+          );
+          return existing.id;
+        }
+      }
+
+      const BLEED_TOOL_LABELS: Record<string, string> = {
+        brush: 'Brush Bleed',
+        smudge: 'Smudge Bleed',
+        blur: 'Blur Bleed',
+        clone: 'Clone Stamp',
+        heal: 'Healing Patch',
+        bucket: 'Bucket Fill',
+        gradient: 'Gradient Bleed',
+        liquify: 'Liquify Warp',
+      };
+      const baseLabel = BLEED_TOOL_LABELS[payload.tool] ?? 'Pixel Bleed';
+      const existingCount = curDoc.layers.filter(
+        (l) => l.name === baseLabel || l.name.startsWith(`${baseLabel} `)
+      ).length;
+      const layerName = existingCount > 0 ? `${baseLabel} ${existingCount + 1}` : baseLabel;
+
+      const newLayer: RasterLayer = {
+        ...createBlankRasterLayer(safeW, safeH, layerName),
+        x: payload.x,
+        y: payload.y,
+        width: safeW,
+        height: safeH,
+        naturalWidth: safeW,
+        naturalHeight: safeH,
+        srcDataUrl: payload.dataUrl,
+      };
+      const key = `raster:${newLayer.id}`;
+      primeCanvasDataUrlCache(payload.dataUrl, payload.canvas);
+      setLiveBufferCanvas(key, payload.canvas, payload.dataUrl, false);
+      commitDocChange(
+        (prev) => ({
+          ...prev,
+          layers: [...prev.layers, newLayer],
+        }),
+        true
+      );
+      setSelectedLayerIds([newLayer.id]);
+      return newLayer.id;
+    },
+    [commitDocChange]
   );
 
   const handleApplyDestructivePixelFilter = useCallback(
@@ -3121,8 +3300,52 @@ export default function App() {
     }
   };
 
+  const applyMagicAttribution = useCallback(
+    (
+      info: AssetAttributionInfo,
+      placement: AttributionPlacement,
+      updateMetadata: boolean
+    ) => {
+      if (viewScreen !== 'editor') {
+        return { added: false, metadataUpdated: false };
+      }
+      const currentDoc = docRef.current;
+      const textLayer = createMagicAttributionTextLayer(currentDoc, info, placement);
+      const entry = buildProjectAttributionEntry(info);
+      commitDocChange((prev) => {
+        const existingAttrs = prev.attributions ?? [];
+        const mergedAttrs = updateMetadata
+          ? existingAttrs.some((a) => a.id === entry.id || a.creditLine === entry.creditLine)
+            ? existingAttrs
+            : [...existingAttrs, entry]
+          : existingAttrs;
+        return {
+          ...prev,
+          layers: [...prev.layers, textLayer],
+          attributions: mergedAttrs,
+        };
+      }, true);
+      setSelectedLayerId(textLayer.id);
+      showToast(
+        updateMetadata
+          ? 'Attribution placed & added to file metadata'
+          : 'Attribution placed on canvas'
+      );
+      return { added: true, metadataUpdated: updateMetadata };
+    },
+    [commitDocChange, setSelectedLayerId, showToast, viewScreen]
+  );
+
+  const attributionContextValue = useMemo(
+    () => ({
+      applyMagicAttribution,
+      hasProjectCanvas: viewScreen === 'editor',
+    }),
+    [applyMagicAttribution, viewScreen]
+  );
+
   return (
-    <>
+    <AttributionProvider value={attributionContextValue}>
       {viewScreen === 'home' ? (
         <HomeScreen
           projects={projects}
@@ -3146,8 +3369,9 @@ export default function App() {
         />
       ) : (
     <div className="h-[100dvh] w-full flex flex-col bg-slate-100 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 overflow-hidden">
-      {/* Compact Sticky Top Studio Header (<= 52px for mobile sticky budget) */}
-      <header className="h-13 pt-safe px-1.5 sm:px-4 bg-white dark:bg-[#121826] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1 sm:gap-2 shrink-0 z-30">
+      {/* Compact Sticky Top Studio Header (safe-area aware outer shell encloses inner bar) */}
+      <header className="pt-safe bg-white dark:bg-[#121826] border-b border-slate-200 dark:border-slate-800 shrink-0 z-30">
+        <div className="h-13 px-1.5 sm:px-4 flex items-center justify-between gap-1 sm:gap-2">
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
@@ -3279,6 +3503,7 @@ export default function App() {
             <span className="hidden min-[360px]:inline">Export</span>
           </button>
         </div>
+        </div>
       </header>
 
       {/* Main Studio Workspace */}
@@ -3326,8 +3551,9 @@ export default function App() {
           </aside>
         )}
 
-        {/* Interactive Canvas Viewport */}
+        {/* Interactive Canvas Viewport & Docked Mobile Drawer Split */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+          <div className="flex-1 min-h-0 flex flex-col relative">
           <CanvasViewport
             doc={doc}
             selectedLayerIds={selectedLayerIds}
@@ -3401,6 +3627,7 @@ export default function App() {
             }}
             onEnsureExpertPaintTarget={handleEnsureExpertPaintTarget}
             onCommitExpertBuffer={handleCommitExpertBuffer}
+            onCommitExpertBleedLayer={handleCommitExpertBleedLayer}
             onExpertCreateTextOrShape={(kind, docX, docY) => {
               if (kind === 'text') {
                 addTextLayer('heading');
@@ -3413,9 +3640,7 @@ export default function App() {
               void docY;
               setExpertTool('transform');
             }}
-            onExportCanvasRef={(c) => {
-              viewportCanvasRef.current = c;
-            }}
+            onExportCanvasRef={handleExportCanvasRef}
             onRenderTickChange={setExpertRenderTick}
             slidePreviewRunId={slidePreviewRunId}
             onReplaySlidePreview={triggerSlidePreview}
@@ -3462,7 +3687,7 @@ export default function App() {
 
           {/* Expert Mode Contextual Selection / Quick Mask Action Bar */}
           {studioMode === 'expert' && (pixelSelection.hasSelection || pixelSelection.quickMask) && (
-            <div className="absolute bottom-16 md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-[#121826]/95 backdrop-blur-md border border-slate-700/90 rounded-2xl px-2 py-1 shadow-xl max-w-[94vw] overflow-x-auto no-scrollbar">
+            <div className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-[#121826]/95 backdrop-blur-md border border-slate-700/90 rounded-2xl px-2 py-1 shadow-xl max-w-[94vw] overflow-x-auto no-scrollbar">
               <button
                 type="button"
                 onClick={() => handleSelectionAction('toggle-quick-mask')}
@@ -3512,9 +3737,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleSelectionAction('clear')}
-                    className="min-h-[36px] px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-rose-300 whitespace-nowrap"
+                    className="min-h-[36px] px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-rose-300 inline-flex items-center gap-1 whitespace-nowrap"
                   >
-                    Clear
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Erase
                   </button>
                   {selectedLayer && (
                     <button
@@ -3558,7 +3784,7 @@ export default function App() {
 
           {/* Expert Mode Floating Studio Panel */}
           {studioMode === 'expert' && expertPanel !== 'none' && (
-            <div className="fixed inset-x-2 bottom-16 md:inset-x-auto md:right-4 md:bottom-16 md:w-[340px] z-40 rounded-3xl bg-[#1A2233]/95 backdrop-blur-xl border border-slate-700/90 shadow-2xl max-h-[64dvh] flex flex-col overflow-hidden">
+            <div className="absolute inset-x-2 bottom-2 md:inset-x-auto md:right-4 md:bottom-3 md:w-[340px] z-40 rounded-3xl bg-[#1A2233]/95 backdrop-blur-xl border border-slate-700/90 shadow-2xl max-h-[64dvh] flex flex-col overflow-hidden">
               <div className="px-4 py-2.5 border-b border-slate-700/80 flex items-center justify-between shrink-0">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-200">
                   {expertPanel === 'tools'
@@ -3742,7 +3968,7 @@ export default function App() {
 
           {/* Dedicated Ultra-Compact Bottom Nudge Menu */}
           {nudgeOpen && selectedLayers.length > 0 && !drawSettings.active && (
-            <div className="fixed bottom-16 md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl px-2 py-1 shadow-lg max-w-[96vw]">
+            <div className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl px-2 py-1 shadow-lg max-w-[96vw]">
               <button
                 type="button"
                 onClick={() => setNudgeStep((s) => (s === 1 ? 10 : 1))}
@@ -3803,7 +4029,7 @@ export default function App() {
             !nudgeOpen &&
             (studioMode === 'design' ||
               (expertTool === 'transform' && !pixelSelection.hasSelection && !pixelSelection.quickMask)) && (
-            <div className="md:hidden fixed bottom-18 left-3 right-3 z-20 flex items-center justify-center pointer-events-none">
+            <div className="md:hidden absolute bottom-3 left-3 right-3 z-20 flex items-center justify-center pointer-events-none">
               <div className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#1A2233]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 rounded-2xl px-2 py-1.5 shadow-lg overflow-x-auto no-scrollbar max-w-full">
                 {studioMode === 'expert' &&
                   selectedLayers.some((l) => l.type !== 'raster' && l.type !== 'adjustment') && (
@@ -3874,7 +4100,7 @@ export default function App() {
             !nudgeOpen &&
             (studioMode === 'design' ||
               (expertTool === 'transform' && !pixelSelection.hasSelection && !pixelSelection.quickMask)) && (
-            <div className="md:hidden fixed bottom-18 left-3 right-3 z-20 flex items-center justify-center pointer-events-none">
+            <div className="md:hidden absolute bottom-3 left-3 right-3 z-20 flex items-center justify-center pointer-events-none">
               <div className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#1A2233]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 rounded-2xl px-2 py-1.5 shadow-lg overflow-x-auto no-scrollbar max-w-full">
                 {studioMode === 'expert' &&
                   selectedLayer.type !== 'raster' &&
@@ -4046,6 +4272,152 @@ export default function App() {
               </div>
             </div>
           )}
+          </div>
+
+          {/* Docked Mobile / Tablet Bottom Split Drawer (keeps full artwork live & visible above) */}
+          {studioMode === 'design' && mobileSheet && (
+            <div className="lg:hidden shrink-0 h-[44dvh] max-h-[46dvh] bg-white border-t border-slate-200 shadow-[0_-8px_24px_rgba(15,23,42,0.08)] flex flex-col z-20 md:pb-safe">
+              <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0">
+                <span className="text-xs font-semibold text-slate-900 capitalize truncate">
+                  {mobileSheet === 'inspector'
+                    ? selectedLayers.length >= 2
+                      ? `${selectedLayers.length} Selected`
+                      : selectedLayer?.name || 'Edit Layer'
+                    : mobileSheet}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    mobileSheet === 'inspector' ? confirmMobileInspector() : setMobileSheet(null)
+                  }
+                  className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 shrink-0"
+                  aria-label={mobileSheet === 'inspector' ? 'Confirm and close' : 'Close'}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-3.5">
+                {mobileSheet === 'inspector' && selectedLayers.length >= 2 ? (
+                  <MultiSelectionInspector
+                    layers={selectedLayers}
+                    onGroup={() => {
+                      handleGroupSelected();
+                      setMobileSheet(null);
+                    }}
+                    onUpdateBatch={(updates) => handleUpdateLayers(updates, true)}
+                    onDuplicateAll={() => {
+                      handleDuplicateSelected();
+                      setMobileSheet(null);
+                    }}
+                    onDeleteAll={() => {
+                      handleDeleteSelected();
+                      setMobileSheet(null);
+                    }}
+                    onPreviewSlide={triggerSlidePreview}
+                  />
+                ) : mobileSheet === 'inspector' && selectedLayer ? (
+                  <LayerInspector
+                    layer={selectedLayer}
+                    canvasWidth={doc.width}
+                    canvasHeight={doc.height}
+                    customFonts={customFonts}
+                    palettes={allPalettes}
+                    copiedStyle={copiedStyle}
+                    onCopyStyle={handleCopyStyle}
+                    onPasteStyle={handlePasteStyle}
+                    onSaveToPalette={handleSaveToPalette}
+                    onRemoveFromPalette={handleRemoveFromPalette}
+                    onUpdate={(patch, commit) => handleUpdateLayer(selectedLayer.id, patch, commit)}
+                    onDuplicate={() => handleDuplicateLayer(selectedLayer.id)}
+                    onDelete={() => handleDeleteLayer(selectedLayer.id)}
+                    onMoveOrder={(dir) => handleMoveLayer(selectedLayer.id, dir)}
+                    onOpenCrop={() => {
+                      setMobileSheet(null);
+                      setCropLayerId(selectedLayer.id);
+                    }}
+                    onOpenCutout={() => {
+                      setMobileSheet(null);
+                      setCutoutLayerId(selectedLayer.id);
+                    }}
+                    onOpenImageEditor={() => {
+                      setMobileSheet(null);
+                      setImageEditorLayerId(selectedLayer.id);
+                    }}
+                    onOpenSvgEditor={() => {
+                      setMobileSheet(null);
+                      setSvgEditorLayerId(selectedLayer.id);
+                    }}
+                    onOpenFrameEditor={() => {
+                      setMobileSheet(null);
+                      setFrameEditorLayerId(selectedLayer.id);
+                    }}
+                    onOpenTextEditor={() => {
+                      setMobileSheet(null);
+                      setTextEditorLayerId(selectedLayer.id);
+                    }}
+                    onOpenShapeEditor={() => {
+                      setMobileSheet(null);
+                      setShapeEditorLayerId(selectedLayer.id);
+                    }}
+                    onOpenNudge={() => {
+                      setMobileSheet(null);
+                      setNudgeOpen(true);
+                    }}
+                    onPickFrameCellPhoto={handlePickFrameCellPhoto}
+                    onUngroup={
+                      selectedLayer.type === 'group'
+                        ? () => {
+                            handleUngroupLayer(selectedLayer.id);
+                            setMobileSheet(null);
+                          }
+                        : undefined
+                    }
+                    onEnterDrawMode={() => {
+                      setMobileSheet(null);
+                      setDrawSettings((s) => ({ ...s, active: true }));
+                    }}
+                    onStartEyedropper={(cb) => {
+                      setEyedropperCallback(() => cb);
+                      setMobileSheet(null);
+                    }}
+                    initialTab={inspectorTabRequest}
+                    onPreviewSlide={triggerSlidePreview}
+                    onApplyAnimationToAllOnSlide={handleApplyAnimationToAllOnSlide}
+                    onOpenAnimationViewer={() => {
+                      setMobileSheet(null);
+                      setAnimationEditorLayerId(selectedLayer.id);
+                    }}
+                  />
+                ) : (
+                  mobileSheet !== 'inspector' && renderToolContent(mobileSheet)
+                )}
+              </div>
+
+              {mobileSheet === 'inspector' && (
+                <div className="px-3.5 py-2 border-t border-slate-200 bg-slate-50 flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={cancelMobileInspector}
+                    className="flex-1 min-h-[38px] rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      inspectorSnapshotRef.current = null;
+                      setMobileSheet(null);
+                    }}
+                    className="flex-1 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <Check className="w-4 h-4" />
+                    Done
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </main>
 
         {/* Desktop / Tablet Right Contextual Layer Inspector (Design Mode) */}
@@ -4129,7 +4501,7 @@ export default function App() {
       </div>
 
       {/* Tablet md-to-lg Compact Inspector Sheet Trigger (Design Mode) */}
-      {studioMode === 'design' && (selectedLayers.length >= 2 ? (
+      {studioMode === 'design' && !mobileSheet && (selectedLayers.length >= 2 ? (
         <div className="hidden md:flex lg:hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-20 gap-2">
           <button
             type="button"
@@ -4195,168 +4567,13 @@ export default function App() {
         )
       ))}
 
-      {/* Mobile Bottom Thumb-Zone Sheet Drawer (Design Mode) */}
-      {studioMode === 'design' && mobileSheet && (
-        <div className="lg:hidden fixed inset-0 z-40 flex flex-col justify-end bg-slate-900/30">
-          <div
-            className="flex-1"
-            onClick={() =>
-              mobileSheet === 'inspector' ? confirmMobileInspector() : setMobileSheet(null)
-            }
-          />
-          <div className="bg-white rounded-t-3xl border-t border-slate-200 shadow-2xl max-h-[74dvh] flex flex-col pb-safe">
-            <div className="pt-2.5 pb-2 px-4 border-b border-slate-100 flex flex-col items-center">
-              <div className="w-10 h-1.5 rounded-full bg-slate-300 mb-2" />
-              <div className="w-full flex items-center justify-between">
-                <span className="text-sm font-semibold text-slate-900 capitalize">
-                  {mobileSheet === 'inspector'
-                    ? selectedLayers.length >= 2
-                      ? `${selectedLayers.length} Selected`
-                      : selectedLayer?.name || 'Edit Layer'
-                    : mobileSheet}
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    mobileSheet === 'inspector' ? confirmMobileInspector() : setMobileSheet(null)
-                  }
-                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
-                  aria-label={mobileSheet === 'inspector' ? 'Confirm and close' : 'Close'}
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4">
-              {mobileSheet === 'inspector' && selectedLayers.length >= 2 ? (
-                <MultiSelectionInspector
-                  layers={selectedLayers}
-                  onGroup={() => {
-                    handleGroupSelected();
-                    setMobileSheet(null);
-                  }}
-                  onUpdateBatch={(updates) => handleUpdateLayers(updates, true)}
-                  onDuplicateAll={() => {
-                    handleDuplicateSelected();
-                    setMobileSheet(null);
-                  }}
-                  onDeleteAll={() => {
-                    handleDeleteSelected();
-                    setMobileSheet(null);
-                  }}
-                  onPreviewSlide={triggerSlidePreview}
-                />
-              ) : mobileSheet === 'inspector' && selectedLayer ? (
-                <LayerInspector
-                  layer={selectedLayer}
-                  canvasWidth={doc.width}
-                  canvasHeight={doc.height}
-                  customFonts={customFonts}
-                  palettes={allPalettes}
-                  copiedStyle={copiedStyle}
-                  onCopyStyle={handleCopyStyle}
-                  onPasteStyle={handlePasteStyle}
-                  onSaveToPalette={handleSaveToPalette}
-                  onRemoveFromPalette={handleRemoveFromPalette}
-                  onUpdate={(patch, commit) => handleUpdateLayer(selectedLayer.id, patch, commit)}
-                  onDuplicate={() => handleDuplicateLayer(selectedLayer.id)}
-                  onDelete={() => handleDeleteLayer(selectedLayer.id)}
-                  onMoveOrder={(dir) => handleMoveLayer(selectedLayer.id, dir)}
-                  onOpenCrop={() => {
-                    setMobileSheet(null);
-                    setCropLayerId(selectedLayer.id);
-                  }}
-                  onOpenCutout={() => {
-                    setMobileSheet(null);
-                    setCutoutLayerId(selectedLayer.id);
-                  }}
-                  onOpenImageEditor={() => {
-                    setMobileSheet(null);
-                    setImageEditorLayerId(selectedLayer.id);
-                  }}
-                  onOpenSvgEditor={() => {
-                    setMobileSheet(null);
-                    setSvgEditorLayerId(selectedLayer.id);
-                  }}
-                  onOpenFrameEditor={() => {
-                    setMobileSheet(null);
-                    setFrameEditorLayerId(selectedLayer.id);
-                  }}
-                  onOpenTextEditor={() => {
-                    setMobileSheet(null);
-                    setTextEditorLayerId(selectedLayer.id);
-                  }}
-                  onOpenShapeEditor={() => {
-                    setMobileSheet(null);
-                    setShapeEditorLayerId(selectedLayer.id);
-                  }}
-                  onOpenNudge={() => {
-                    setMobileSheet(null);
-                    setNudgeOpen(true);
-                  }}
-                  onPickFrameCellPhoto={handlePickFrameCellPhoto}
-                  onUngroup={
-                    selectedLayer.type === 'group'
-                      ? () => {
-                          handleUngroupLayer(selectedLayer.id);
-                          setMobileSheet(null);
-                        }
-                      : undefined
-                  }
-                  onEnterDrawMode={() => {
-                    setMobileSheet(null);
-                    setDrawSettings((s) => ({ ...s, active: true }));
-                  }}
-                  onStartEyedropper={(cb) => {
-                    setEyedropperCallback(() => cb);
-                    setMobileSheet(null);
-                  }}
-                  initialTab={inspectorTabRequest}
-                  onPreviewSlide={triggerSlidePreview}
-                  onApplyAnimationToAllOnSlide={handleApplyAnimationToAllOnSlide}
-                  onOpenAnimationViewer={() => {
-                    setMobileSheet(null);
-                    setAnimationEditorLayerId(selectedLayer.id);
-                  }}
-                />
-              ) : (
-                mobileSheet !== 'inspector' && renderToolContent(mobileSheet)
-              )}
-            </div>
-
-            {mobileSheet === 'inspector' && (
-              <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={cancelMobileInspector}
-                  className="flex-1 min-h-[42px] rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    inspectorSnapshotRef.current = null;
-                    setMobileSheet(null);
-                  }}
-                  className="flex-1 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
-                >
-                  <Check className="w-4 h-4" />
-                  Done
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Design Mode Mobile Fixed Thumb Toolbar (<= 58px height) */}
+      {/* Design Mode Mobile Fixed Thumb Toolbar */}
       {studioMode === 'design' ? (
         <nav
           aria-label="Design Tools"
-          className="md:hidden h-14.5 pb-safe bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6 items-center shrink-0 z-30"
+          className="md:hidden pb-safe bg-white/95 backdrop-blur-md border-t border-slate-200 shrink-0 z-30"
         >
+          <div className="h-14.5 grid grid-cols-6 items-center">
           {TOOL_TABS.map((tab) => {
             const Icon = tab.icon;
             const isOpen = mobileSheet === tab.id;
@@ -4376,13 +4593,15 @@ export default function App() {
               </button>
             );
           })}
+          </div>
         </nav>
       ) : (
-        /* Expert Mode Compact Bottom Studio Dock (<= 56px height) */
+        /* Expert Mode Compact Bottom Studio Dock */
         <nav
           aria-label="Expert Studio Tools"
-          className="h-14 pb-safe bg-[#121826]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-6 items-center shrink-0 z-30 md:max-w-xl md:mx-auto md:mb-2 md:rounded-2xl md:border md:shadow-2xl"
+          className="pb-safe bg-[#121826]/95 backdrop-blur-md border-t border-slate-800 shrink-0 z-30 md:w-full md:max-w-xl md:mx-auto md:mb-2 md:rounded-2xl md:border md:shadow-2xl"
         >
+          <div className="h-14 grid grid-cols-6 items-center">
           {(() => {
             const activeMeta = EXPERT_TOOL_META.find((t) => t.id === expertTool);
             const ToolIcon = activeMeta?.icon ?? Paintbrush;
@@ -4462,6 +4681,7 @@ export default function App() {
               Ruler
             </span>
           </button>
+          </div>
         </nav>
       )}
 
@@ -4638,6 +4858,6 @@ export default function App() {
           {toastMsg}
         </div>
       )}
-    </>
+    </AttributionProvider>
   );
 }

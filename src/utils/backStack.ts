@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 
 interface BackStackEntry {
   token: string;
@@ -14,6 +16,7 @@ let ignorePopCount = 0;
 let ignoreResetTimer: number | null = null;
 let microtaskScheduled = false;
 let listenerAttached = false;
+let nativeListenerAttached = false;
 
 function clearIgnoreResetTimer() {
   if (ignoreResetTimer !== null && typeof window !== 'undefined') {
@@ -31,25 +34,58 @@ function scheduleIgnoreReset() {
   }, 180);
 }
 
-function ensurePopstateListener() {
-  if (listenerAttached || typeof window === 'undefined') return;
-  listenerAttached = true;
-  window.addEventListener('popstate', () => {
-    if (ignorePopCount > 0) {
-      ignorePopCount -= 1;
-      if (ignorePopCount === 0) clearIgnoreResetTimer();
-      return;
+/**
+ * Handles a hardware back button press by invoking the highest-priority open surface handler.
+ * When no surface or screen handler remains on the stack inside a native shell, exits the app.
+ */
+export function handleHardwareBackPress(): boolean {
+  if (stack.length > 0) {
+    const top = stack.pop()!;
+    top.historyPopped = true;
+    pendingGoBack += 1;
+    scheduleFlush();
+    try {
+      top.onBack();
+    } catch {
+      // ignore handler error
     }
-    const top = stack.pop();
-    if (top) {
-      top.historyPopped = true;
-      try {
-        top.onBack();
-      } catch {
-        // ignore handler error
+    return true;
+  }
+  if (Capacitor.isNativePlatform()) {
+    CapacitorApp.exitApp().catch(() => {});
+  }
+  return false;
+}
+
+function ensureBackListeners() {
+  if (typeof window === 'undefined') return;
+  if (!listenerAttached) {
+    listenerAttached = true;
+    window.addEventListener('popstate', () => {
+      if (ignorePopCount > 0) {
+        ignorePopCount -= 1;
+        if (ignorePopCount === 0) clearIgnoreResetTimer();
+        return;
       }
-    }
-  });
+      const top = stack.pop();
+      if (top) {
+        top.historyPopped = true;
+        try {
+          top.onBack();
+        } catch {
+          // ignore handler error
+        }
+      }
+    });
+  }
+  if (!nativeListenerAttached && Capacitor.isNativePlatform()) {
+    nativeListenerAttached = true;
+    CapacitorApp.addListener('backButton', () => {
+      handleHardwareBackPress();
+    }).catch(() => {
+      nativeListenerAttached = false;
+    });
+  }
 }
 
 function insertOrdered(entry: BackStackEntry) {
@@ -88,16 +124,20 @@ function scheduleFlush() {
 
 /**
  * Registers an active UI surface (modal, edit screen, drawer, menu, or mode)
- * with the browser history stack so pressing the hardware/browser Back button
- * closes the topmost open surface instead of exiting the app.
+ * with the browser history stack and Capacitor hardware Back handler so pressing
+ * Back closes the topmost open surface instead of exiting the app.
  */
 export function useBackHandler(active: boolean, onBack: () => void, priority = 50) {
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
 
   useEffect(() => {
+    ensureBackListeners();
+  }, []);
+
+  useEffect(() => {
     if (!active || typeof window === 'undefined') return;
-    ensurePopstateListener();
+    ensureBackListeners();
 
     const token = `luma-back-${++seq}`;
     const entry: BackStackEntry = {

@@ -13,17 +13,8 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import {
-  AssetAttributionInfo,
-  getBadgeColorClasses,
-  getCustomFontAttribution,
-  getOpenSourceFontAttribution,
-} from '../data/attributions';
-import {
-  BUNDLED_OPEN_SOURCE_FONTS,
-  FONT_GROUP_CATEGORIES,
-  ensureOpenSourceFontLoaded,
-} from '../data/fonts';
+import { AssetAttributionInfo } from '../data/attributions';
+import { ensureOpenSourceFontLoaded } from '../data/fonts';
 import { isTransparentPaint } from '../data/palettes';
 import { applyMaskPath, drawTextLayer, measureTextLayerHeight } from '../engine/canvasRenderer';
 import {
@@ -43,6 +34,7 @@ import {
 import { useBackHandler } from '../utils/backStack';
 import { AttributionModal } from './AttributionModal';
 import { ColorGradientPicker, PaintSlotControl } from './ColorGradientPicker';
+import { FontPickerControl } from './FontPickerControl';
 import { ColorPickerButton } from './StudioColorPickerModal';
 import { EditorPreviewStage } from './EditorPreviewStage';
 import {
@@ -651,14 +643,6 @@ export const TextEditorModal: React.FC<TextEditorModalProps> = ({
 
   useBackHandler(true, handleConfirm, 52);
 
-  const matchedCustomFont = customFonts.find((cf) => cf.family === fontFamily);
-  const matchedOsFont = BUNDLED_OPEN_SOURCE_FONTS.find((f) => f.family === fontFamily);
-  const currentFontAttr = matchedCustomFont
-    ? getCustomFontAttribution(matchedCustomFont)
-    : matchedOsFont
-    ? getOpenSourceFontAttribution(matchedOsFont)
-    : null;
-
   const hasHighlight = !isTransparentPaint(backgroundColor);
 
   return (
@@ -799,53 +783,18 @@ export const TextEditorModal: React.FC<TextEditorModalProps> = ({
               </div>
 
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-xs font-semibold text-slate-700">Font Family</label>
-                  {currentFontAttr && (
-                    <button
-                      type="button"
-                      onClick={() => setFontAttribution(currentFontAttr)}
-                      title={`${currentFontAttr.licenseName} — Click for license details`}
-                      className={`px-1.5 py-0.5 rounded-md border text-[9px] font-bold leading-none transition-colors ${getBadgeColorClasses(
-                        currentFontAttr.shortBadge
-                      )}`}
-                    >
-                      {currentFontAttr.shortBadge}
-                    </button>
-                  )}
-                </div>
-                <select
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Font Family
+                </label>
+                <FontPickerControl
                   value={fontFamily}
-                  onChange={(e) => {
-                    const nextFont = e.target.value;
+                  customFonts={customFonts}
+                  onOpenAttribution={(info) => setFontAttribution(info)}
+                  onChange={(nextFont) => {
                     ensureOpenSourceFontLoaded(nextFont, () => setRenderTick((t) => t + 1));
                     setFontFamily(nextFont);
                   }}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900"
-                >
-                  {customFonts.length > 0 && (
-                    <optgroup label="Uploaded Custom Fonts">
-                      {customFonts.map((cf) => (
-                        <option key={cf.id} value={cf.family}>
-                          {cf.family}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {FONT_GROUP_CATEGORIES.slice(1).map((cat) => {
-                    const groupFonts = BUNDLED_OPEN_SOURCE_FONTS.filter((f) => f.category === cat);
-                    if (groupFonts.length === 0) return null;
-                    return (
-                      <optgroup key={cat} label={`${cat} (${groupFonts.length})`}>
-                        {groupFonts.map((f) => (
-                          <option key={f.family} value={f.family}>
-                            {f.family}
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
-                </select>
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">

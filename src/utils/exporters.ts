@@ -3,13 +3,32 @@ import {
   compileDocumentToSvgString,
   renderDocumentToExportCanvas,
 } from '../engine/exportEngine';
+import { ensureDocumentVideosLoaded } from '../engine/videoCache';
 import { DesignDocument, ExportFormat } from '../types/studio';
+import {
+  embedJpegMetadata,
+  embedPngMetadata,
+  embedWebpMetadata,
+  formatAttributionsText,
+  formatAuthorsText,
+  getDocumentAttributions,
+} from './exportMetadata';
+import {
+  renderMp4VideoBlob,
+  VideoCompressionPreset,
+  VideoResolutionPreset,
+} from './mp4Exporter';
 
 export interface ExporterOptions {
   scale?: number;
   quality?: number;
   transparent?: boolean;
   includeBleedAndCropMarks?: boolean;
+  resolution?: VideoResolutionPreset;
+  fps?: 24 | 30 | 60;
+  compression?: VideoCompressionPreset;
+  perSlideDurationSec?: number;
+  onProgress?: (progress: number, statusText?: string) => void;
 }
 
 export interface ExporterRegistration {
@@ -57,7 +76,10 @@ async function prepareRenderEnvironment(docs: DesignDocument[]): Promise<void> {
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     await document.fonts.ready;
   }
-  await Promise.all(docs.map((pageDoc) => ensureAllDocumentImagesLoaded(pageDoc, true)));
+  await Promise.all([
+    ...docs.map((pageDoc) => ensureAllDocumentImagesLoaded(pageDoc, true)),
+    ...docs.map((pageDoc) => ensureDocumentVideosLoaded(pageDoc)),
+  ]);
 }
 
 async function canvasToBlobSafe(
@@ -129,11 +151,15 @@ async function renderRasterBlob(
     Boolean(options.includeBleedAndCropMarks)
   );
 
-  return canvasToBlobSafe(
+  const rawBlob = await canvasToBlobSafe(
     canvas,
     mimeType,
     mimeType === 'image/png' ? undefined : quality
   );
+
+  if (mimeType === 'image/png') return embedPngMetadata(rawBlob, doc);
+  if (mimeType === 'image/jpeg') return embedJpegMetadata(rawBlob, doc);
+  return embedWebpMetadata(rawBlob, doc);
 }
 
 async function renderSvgBlob(
@@ -202,6 +228,17 @@ async function renderPdfBlob(
     throw new Error('Nenhuma página disponível para gerar o PDF.');
   }
 
+  const attrsText = formatAttributionsText(doc);
+  pdf.setProperties({
+    title: doc.title || 'Projeto LumaCanvas',
+    author: formatAuthorsText(doc),
+    subject: attrsText ? `Credits: ${attrsText}` : 'Created with LumaCanvas Studio',
+    keywords: getDocumentAttributions(doc)
+      .map((a) => `${a.title} (${a.licenseBadge})`)
+      .join(', '),
+    creator: 'LumaCanvas Studio',
+  });
+
   return pdf.output('blob');
 }
 
@@ -219,6 +256,12 @@ async function renderPptxBlob(
   const PptxGenJS = PptxGenModule.default;
   const pres = new PptxGenJS();
   pres.title = doc.title || 'Projeto LumaCanvas';
+  pres.author = formatAuthorsText(doc);
+  const attrsText = formatAttributionsText(doc);
+  pres.subject = attrsText ? `Credits: ${attrsText}` : 'Created with LumaCanvas Studio';
+  if (attrsText) {
+    pres.company = attrsText.slice(0, 200);
+  }
 
   const baseW = Math.max(1, doc.width);
   const baseH = Math.max(1, doc.height);
@@ -267,7 +310,6 @@ async function renderDocxBlob(
   const docxScale = Math.max(1, Math.min(3, options.scale ?? 2));
   const { Document, ImageRun, Packer, PageOrientation, Paragraph } = await import('docx');
 
-  // Fit artboard proportionally into max 720px (~7.5 in at 96 DPI) content frame while sizing Word page proportionally
   const sections = await Promise.all(
     pageDocs.map(async (pageDoc) => {
       const canvas = renderDocumentToExportCanvas(pageDoc, docxScale, true, false);
@@ -318,8 +360,11 @@ async function renderDocxBlob(
     })
   );
 
+  const attrsText = formatAttributionsText(doc);
   const wordDoc = new Document({
     title: doc.title || 'Projeto LumaCanvas',
+    creator: formatAuthorsText(doc),
+    description: attrsText ? `Attributions: ${attrsText}` : 'Created with LumaCanvas Studio',
     sections,
   });
 
@@ -369,6 +414,18 @@ export const EXPORTERS: Record<ExportFormat, ExporterRegistration> = {
     extension: 'pptx',
     mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     handler: (doc, options) => renderPptxBlob(doc, options),
+  },
+  mp4: {
+    extension: 'mp4',
+    mimeType: 'video/mp4',
+    handler: (doc, options) =>
+      renderMp4VideoBlob(doc, {
+        resolution: options?.resolution ?? '1080p',
+        fps: options?.fps ?? 30,
+        compression: options?.compression ?? 'balanced',
+        perSlideDurationSec: options?.perSlideDurationSec ?? 4,
+        onProgress: options?.onProgress,
+      }),
   },
   json: {
     extension: 'json',

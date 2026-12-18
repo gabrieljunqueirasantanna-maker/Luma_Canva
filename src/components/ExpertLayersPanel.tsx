@@ -18,7 +18,6 @@ import {
   Trash2,
   Unlock,
   Wand2,
-  X,
 } from 'lucide-react';
 import { ADJUSTMENT_LABELS } from '../engine/expertPixelEngine';
 import {
@@ -28,6 +27,7 @@ import {
   ChannelVisibilityState,
   LayerItem,
 } from '../types/studio';
+import { useBackHandler } from '../utils/backStack';
 
 interface ExpertLayersPanelProps {
   layers: LayerItem[];
@@ -106,6 +106,7 @@ export const ExpertLayersPanel: React.FC<ExpertLayersPanelProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'layers' | 'channels'>('layers');
   const [showAdjMenu, setShowAdjMenu] = useState(false);
+  useBackHandler(showAdjMenu, () => setShowAdjMenu(false), 40);
 
   const effectiveSelectedIds =
     selectedLayerIds.length > 0 ? selectedLayerIds : selectedLayerId ? [selectedLayerId] : [];
@@ -206,14 +207,16 @@ export const ExpertLayersPanel: React.FC<ExpertLayersPanelProps> = ({
     }
   };
 
+  void onClose;
+
   return (
-    <div className="w-80 sm:w-[340px] bg-[#121826]/96 backdrop-blur-md border border-slate-700/70 rounded-2xl shadow-2xl text-slate-100 overflow-hidden flex flex-col max-h-[70dvh]">
-      <div className="px-3.5 py-2.5 border-b border-slate-700/60 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0B0F17] border border-slate-700/60">
+    <div className="w-full text-slate-100 flex flex-col">
+      <div className="pb-2.5 border-b border-slate-700/60 flex items-center justify-between gap-2 shrink-0">
+        <div className="w-full grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#0B0F17] border border-slate-700/60">
           <button
             type="button"
             onClick={() => setSubTab('layers')}
-            className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap ${
+            className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
               subTab === 'layers' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -222,22 +225,13 @@ export const ExpertLayersPanel: React.FC<ExpertLayersPanelProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('channels')}
-            className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap ${
+            className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
               subTab === 'channels' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
             Channels
           </button>
         </div>
-
-        <button
-          type="button"
-          onClick={onClose}
-          className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
-          aria-label="Close layers panel"
-        >
-          <X className="w-4 h-4" />
-        </button>
       </div>
 
       {subTab === 'layers' ? (

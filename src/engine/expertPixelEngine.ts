@@ -6,6 +6,7 @@ import {
   DEFAULT_FILTERS,
   ExpertBrushPresetId,
   ExpertBrushSettings,
+  ExpertToolId,
   LayerItem,
   PerspectiveCornerOffsets,
   RasterLayer,
@@ -36,7 +37,7 @@ export const DEFAULT_EXPERT_BRUSH_SETTINGS: ExpertBrushSettings = {
   wandTolerance: 26,
   wandContiguous: true,
   wandSampleAll: true,
-  selectionMode: 'replace',
+  selectionMode: 'add',
   selectionFeather: 0,
   quickMaskErase: false,
   cloneAligned: true,
@@ -45,8 +46,8 @@ export const DEFAULT_EXPERT_BRUSH_SETTINGS: ExpertBrushSettings = {
   liquifyStrength: 58,
   brushBleedLayers: false,
   bleedMix: 55,
-  smudgeSampleAll: true,
-  blurSampleAll: true,
+  smudgeSampleAll: false,
+  blurSampleAll: false,
   eraserBleedLayers: false,
   eyedropperSampleAll: true,
   liquifySampleAll: false,
@@ -151,6 +152,26 @@ export function getLiveBufferCanvas(
   const existing = liveBufferPool.get(bufferKey);
   if (existing && existing.canvas.width === safeW && existing.canvas.height === safeH) {
     if (existing.dirty || !srcDataUrl || existing.sig === srcDataUrl) {
+      return existing.canvas;
+    }
+    const existingCtx = existing.canvas.getContext('2d');
+    if (existingCtx) {
+      const img = new Image();
+      img.onload = () => {
+        const entry = liveBufferPool.get(bufferKey);
+        if (!entry || entry.dirty || entry.sig !== srcDataUrl) return;
+        const c2 = entry.canvas.getContext('2d');
+        if (c2) {
+          c2.clearRect(0, 0, safeW, safeH);
+          c2.drawImage(img, 0, 0, safeW, safeH);
+        }
+      };
+      img.src = srcDataUrl;
+      if (img.complete && img.naturalWidth > 0) {
+        existingCtx.clearRect(0, 0, safeW, safeH);
+        existingCtx.drawImage(img, 0, 0, safeW, safeH);
+      }
+      existing.sig = srcDataUrl;
       return existing.canvas;
     }
   }
@@ -1889,17 +1910,23 @@ export function cloneOrHealSegment(
         let ng = sgRaw;
         let nb = sbRaw;
 
-        if (healMode && preTarget[di + 3] > 8) {
+        const dstDocPt = layerLocalToDocPoint(x, y, layer);
+        const hasDstOnTarget = preTarget[di + 3] > 8;
+        const canHealFromSample =
+          healMode &&
+          !hasDstOnTarget &&
+          dstDocPt.x >= 0 &&
+          dstDocPt.y >= 0 &&
+          dstDocPt.x < sw &&
+          dstDocPt.y < sh &&
+          sampleBilinearRgba(sampleData, sw, sh, dstDocPt.x, dstDocPt.y)[3] > 8;
+
+        if (healMode && (hasDstOnTarget || canHealFromSample)) {
           // Frequency Separation Healing: lowFreq(dst) + highFreq(src)
           const [lowSrcR, lowSrcG, lowSrcB] = sampleLocalLowFreqRgb(sampleData, sw, sh, sx, sy, freqRad);
-          const [lowDstR, lowDstG, lowDstB] = sampleLocalLowFreqRgb(
-            preTarget,
-            bw,
-            bh,
-            x - minX,
-            y - minY,
-            freqRad
-          );
+          const [lowDstR, lowDstG, lowDstB] = hasDstOnTarget
+            ? sampleLocalLowFreqRgb(preTarget, bw, bh, x - minX, y - minY, freqRad)
+            : sampleLocalLowFreqRgb(sampleData, sw, sh, dstDocPt.x, dstDocPt.y, freqRad);
           nr = Math.max(0, Math.min(255, lowDstR + (srRaw - lowSrcR)));
           ng = Math.max(0, Math.min(255, lowDstG + (sgRaw - lowSrcG)));
           nb = Math.max(0, Math.min(255, lowDstB + (sbRaw - lowSrcB)));
@@ -2845,6 +2872,192 @@ export function renderLiquifiedCanvas(
     }
   }
   dctx.putImageData(dstImg, 0, 0);
+}
+
+export interface CroppedCanvasBoundsResult {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  canvas: HTMLCanvasElement;
+  dataUrl: string;
+}
+
+export function isBleedModeActiveForTool(
+  tool: ExpertToolId,
+  brush?: ExpertBrushSettings | null
+): boolean {
+  if (!brush) return false;
+  switch (tool) {
+    case 'brush':
+      return Boolean(brush.brushBleedLayers);
+    case 'eraser':
+      return Boolean(brush.eraserBleedLayers);
+    case 'smudge':
+      return Boolean(brush.smudgeSampleAll);
+    case 'blur':
+      return Boolean(brush.blurSampleAll);
+    case 'clone':
+    case 'heal':
+      return Boolean(brush.cloneSampleAll);
+    case 'bucket':
+      return Boolean(brush.bucketSampleAll);
+    case 'gradient':
+      return Boolean(brush.gradientBleedLayers);
+    case 'liquify':
+      return Boolean(brush.liquifySampleAll);
+    default:
+      return false;
+  }
+}
+
+export function cropCanvasToNonTransparentBounds(
+  canvas: HTMLCanvasElement,
+  padding = 2
+): CroppedCanvasBoundsResult | null {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w <= 0 || h <= 0) return null;
+
+  const data = ctx.getImageData(0, 0, w, h).data;
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      if (data[rowOff + x * 4 + 3] > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+
+  const cx0 = Math.max(0, minX - padding);
+  const cy0 = Math.max(0, minY - padding);
+  const cx1 = Math.min(w - 1, maxX + padding);
+  const cy1 = Math.min(h - 1, maxY + padding);
+  const cw = Math.max(1, cx1 - cx0 + 1);
+  const ch = Math.max(1, cy1 - cy0 + 1);
+
+  const cropped = document.createElement('canvas');
+  cropped.width = cw;
+  cropped.height = ch;
+  const cctx = cropped.getContext('2d');
+  if (!cctx) return null;
+  cctx.drawImage(canvas, cx0, cy0, cw, ch, 0, 0, cw, ch);
+
+  return {
+    x: cx0,
+    y: cy0,
+    width: cw,
+    height: ch,
+    canvas: cropped,
+    dataUrl: cropped.toDataURL('image/png'),
+  };
+}
+
+export function extractLiquifyChangedBlobCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  warpedCanvas: HTMLCanvasElement,
+  field: LiquifyField,
+  selection?: PixelSelectionState | null
+): HTMLCanvasElement {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const sctx = sourceCanvas.getContext('2d');
+  const wctx = warpedCanvas.getContext('2d');
+  const octx = out.getContext('2d');
+  if (!sctx || !wctx || !octx || w <= 0 || h <= 0) return out;
+
+  const srcData = sctx.getImageData(0, 0, w, h).data;
+  const warpData = wctx.getImageData(0, 0, w, h).data;
+  const outImg = octx.createImageData(w, h);
+  const dst = outImg.data;
+
+  const { cols, rows, dx, dy } = field;
+  const scaleX = (cols - 1) / Math.max(1, w);
+  const scaleY = (rows - 1) / Math.max(1, h);
+  const hasSel = Boolean(selection && selection.hasSelection);
+  const identityLayer = {
+    x: 0,
+    y: 0,
+    width: w,
+    height: h,
+    rotation: 0,
+    flipX: false,
+    flipY: false,
+  } as LayerItem;
+
+  for (let y = 0; y < h; y++) {
+    const gy = y * scaleY;
+    const r0 = Math.min(rows - 2, Math.floor(gy));
+    const fy = gy - r0;
+    const rowOff = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const i = rowOff + x * 4;
+      const wa = warpData[i + 3];
+      if (wa === 0) continue;
+
+      const gx = x * scaleX;
+      const c0 = Math.min(cols - 2, Math.floor(gx));
+      const fx = gx - c0;
+
+      const i00 = r0 * cols + c0;
+      const i10 = i00 + 1;
+      const i01 = i00 + cols;
+      const i11 = i01 + 1;
+
+      const offX =
+        (dx[i00] * (1 - fx) + dx[i10] * fx) * (1 - fy) +
+        (dx[i01] * (1 - fx) + dx[i11] * fx) * fy;
+      const offY =
+        (dy[i00] * (1 - fx) + dy[i10] * fx) * (1 - fy) +
+        (dy[i01] * (1 - fx) + dy[i11] * fx) * fy;
+
+      const disp = Math.hypot(offX, offY);
+      const rgbaDiff =
+        Math.abs(warpData[i] - srcData[i]) +
+        Math.abs(warpData[i + 1] - srcData[i + 1]) +
+        Math.abs(warpData[i + 2] - srcData[i + 2]) +
+        Math.abs(wa - srcData[i + 3]);
+
+      if (disp < 0.2 && rgbaDiff < 8) continue;
+
+      const tDisp = Math.max(0, Math.min(1, (disp - 0.2) / 1.15));
+      const dispWeight = tDisp * tDisp * (3 - 2 * tDisp);
+      const tDiff = Math.max(0, Math.min(1, (rgbaDiff - 8) / 28));
+      const diffWeight = tDiff * tDiff * (3 - 2 * tDiff);
+
+      let keep = Math.max(dispWeight, diffWeight);
+      if (hasSel) {
+        keep *= getSelectionFactorAtLayerPixel(x, y, identityLayer, selection ?? null);
+      }
+      if (keep <= 0.004) continue;
+
+      const outA = Math.round(wa * keep);
+      if (outA <= 0) continue;
+
+      dst[i] = warpData[i];
+      dst[i + 1] = warpData[i + 1];
+      dst[i + 2] = warpData[i + 2];
+      dst[i + 3] = outA;
+    }
+  }
+
+  octx.putImageData(outImg, 0, 0);
+  return out;
 }
 
 /* -------------------- PERSPECTIVE QUADRILATERAL HOMOGRAPHY WARP -------------------- */

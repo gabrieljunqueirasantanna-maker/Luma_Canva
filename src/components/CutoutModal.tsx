@@ -3,7 +3,9 @@ import {
   Check,
   Eraser,
   Layers,
+  Minus,
   Paintbrush,
+  Plus,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -13,6 +15,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import {
+  AutoCutoutMode,
   applyCutoutWandMask,
   combineCutoutMasks,
   computeCutoutWandMask,
@@ -291,7 +294,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
   const draftRef = useRef<{
     tolerance?: number;
     feather?: number;
-    autoMode?: 'auto-edge' | 'global';
+    autoMode?: AutoCutoutMode;
     tool?: CutoutTool;
     brushSize?: number;
     brushSoftness?: number;
@@ -309,23 +312,27 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
   } | null>(loadEditorDraft(draftKey));
   const draft = draftRef.current;
 
-  const [tolerance, setTolerance] = useState<number>(draft?.tolerance ?? 30);
+  const [tolerance, setTolerance] = useState<number>(draft?.tolerance ?? 35);
   const [feather, setFeather] = useState<number>(draft?.feather ?? 5);
-  const [autoMode, setAutoMode] = useState<'auto-edge' | 'global'>(
-    draft?.autoMode ?? 'auto-edge'
+  const [autoMode, setAutoMode] = useState<AutoCutoutMode>(
+    draft?.autoMode ?? 'smart'
   );
+  const [autoPinMode, setAutoPinMode] = useState<'off' | 'keep' | 'remove'>('off');
+  const [keepSeeds, setKeepSeeds] = useState<Array<{ x: number; y: number }>>([]);
+  const [removeSeeds, setRemoveSeeds] = useState<Array<{ x: number; y: number }>>([]);
   const [tool, setTool] = useState<CutoutTool>(draft?.tool ?? 'wand-select');
 
-  // Magic Wand settings
+  // Magic Wand settings (defaults to multi-selection '+ Add' mode before Erase)
   const [wandTolerance, setWandTolerance] = useState<number>(draft?.wandTolerance ?? 28);
   const [wandFeather, setWandFeather] = useState<number>(draft?.wandFeather ?? 3);
   const [wandEdgeProtect, setWandEdgeProtect] = useState<number>(draft?.wandEdgeProtect ?? 55);
   const [wandContiguous, setWandContiguous] = useState<boolean>(draft?.wandContiguous ?? true);
   const [wandCombineMode, setWandCombineMode] = useState<WandCombineMode>(
-    draft?.wandCombineMode ?? 'replace'
+    draft?.wandCombineMode ?? 'add'
   );
   const [wandAutoErase, setWandAutoErase] = useState<boolean>(draft?.wandAutoErase ?? false);
   const [hasWandSelection, setHasWandSelection] = useState(false);
+  const [wandTapCount, setWandTapCount] = useState(0);
 
   // Brush & Magic Brush settings
   const [brushSize, setBrushSize] = useState<number>(draft?.brushSize ?? 28);
@@ -433,6 +440,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     wandPreTapMaskRef.current = null;
     lastWandTapRef.current = null;
     setHasWandSelection(false);
+    setWandTapCount(0);
     flushSelectionOverlay();
   };
 
@@ -467,9 +475,9 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
           workingDataRef.current = ctx.getImageData(0, 0, w, h);
         } else if ((draft?.tool ?? 'wand-select') === 'magic-erase') {
           workingDataRef.current = removeBackgroundLocally(orig, {
-            tolerance: draft?.tolerance ?? 30,
+            tolerance: draft?.tolerance ?? 35,
             feather: draft?.feather ?? 5,
-            mode: draft?.autoMode ?? 'auto-edge',
+            mode: draft?.autoMode ?? 'smart',
             extraSeeds: [],
             protectedPoints: [],
           });
@@ -536,7 +544,13 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     setUndoCount(undoStackRef.current.length);
   };
 
-  const runAutoPass = (nextTol = tolerance, nextFeather = feather, nextMode = autoMode) => {
+  const runAutoPass = (
+    nextTol = tolerance,
+    nextFeather = feather,
+    nextMode: AutoCutoutMode = autoMode,
+    nextKeepSeeds = keepSeeds,
+    nextRemoveSeeds = removeSeeds
+  ) => {
     if (!originalDataRef.current) return;
     pushUndoSnapshot();
     clearWandSelection();
@@ -544,8 +558,8 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
       tolerance: nextTol,
       feather: nextFeather,
       mode: nextMode,
-      extraSeeds: [],
-      protectedPoints: [],
+      extraSeeds: nextRemoveSeeds,
+      protectedPoints: nextKeepSeeds,
     });
     flushPreview();
   };
@@ -554,6 +568,9 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     if (!originalDataRef.current) return;
     pushUndoSnapshot();
     clearWandSelection();
+    setKeepSeeds([]);
+    setRemoveSeeds([]);
+    setAutoPinMode('off');
     const orig = originalDataRef.current;
     workingDataRef.current = new ImageData(
       new Uint8ClampedArray(orig.data),
@@ -694,13 +711,29 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
       }
       wandMaskRef.current = anySelected ? combined : null;
       setHasWandSelection(anySelected);
+      if (anySelected) {
+        setWandTapCount((c) => (wandCombineMode === 'replace' ? 1 : c + 1));
+      } else {
+        setWandTapCount(0);
+      }
       flushSelectionOverlay();
       return;
     }
 
-    pushUndoSnapshot();
-
     if (tool === 'magic-erase') {
+      if (autoPinMode === 'keep') {
+        const nextKeep = [...keepSeeds, pt];
+        setKeepSeeds(nextKeep);
+        runAutoPass(tolerance, feather, autoMode, nextKeep, removeSeeds);
+        return;
+      }
+      if (autoPinMode === 'remove') {
+        const nextRemove = [...removeSeeds, pt];
+        setRemoveSeeds(nextRemove);
+        runAutoPass(tolerance, feather, autoMode, keepSeeds, nextRemove);
+        return;
+      }
+      pushUndoSnapshot();
       workingDataRef.current = applyMagicEraserAt(
         workingDataRef.current,
         pt.x,
@@ -711,6 +744,8 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
       flushPreview();
       return;
     }
+
+    pushUndoSnapshot();
 
     isDrawingRef.current = true;
     lockedBrushColorRef.current = null;
@@ -903,6 +938,34 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                       }}
                     />
                   )}
+                {tool === 'magic-erase' && !showOriginal && (
+                  <>
+                    {keepSeeds.map((seed, idx) => (
+                      <div
+                        key={`keep-${idx}`}
+                        className="absolute pointer-events-none w-5 h-5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-emerald-500 border-2 border-white shadow-md flex items-center justify-center text-white"
+                        style={{
+                          left: seed.x * scaleFactor,
+                          top: seed.y * scaleFactor,
+                        }}
+                      >
+                        <Plus className="w-3 h-3 stroke-[3]" />
+                      </div>
+                    ))}
+                    {removeSeeds.map((seed, idx) => (
+                      <div
+                        key={`rm-${idx}`}
+                        className="absolute pointer-events-none w-5 h-5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-rose-500 border-2 border-white shadow-md flex items-center justify-center text-white"
+                        style={{
+                          left: seed.x * scaleFactor,
+                          top: seed.y * scaleFactor,
+                        }}
+                      >
+                        <Minus className="w-3 h-3 stroke-[3]" />
+                      </div>
+                    ))}
+                  </>
+                )}
               </div>
             );
           }}
@@ -913,7 +976,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
           <div className="px-3 py-2 bg-blue-50 border-t border-blue-200/80 flex items-center justify-between gap-2 shrink-0">
             <span className="text-[11px] font-semibold text-blue-900 flex items-center gap-1.5 truncate">
               <Wand2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              Area Selected
+              {wandTapCount > 1 ? `Area Selected (${wandTapCount} regions)` : 'Area Selected'}
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -1101,6 +1164,18 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setAutoMode('smart');
+                      runAutoPass(tolerance, feather, 'smart');
+                    }}
+                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md ${
+                      autoMode === 'smart' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Smart Subject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       setAutoMode('auto-edge');
                       runAutoPass(tolerance, feather, 'auto-edge');
                     }}
@@ -1126,16 +1201,69 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                 <button
                   type="button"
                   onClick={() => runAutoPass(tolerance, feather, autoMode)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs font-semibold text-white flex items-center gap-1 shadow-xs"
                 >
-                  Run Auto Cutout
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Auto Remove BG
                 </button>
+              </div>
+
+              {/* Interactive Refinement Pins for Smart Subject */}
+              <div className="flex items-center justify-between gap-2 flex-wrap p-2 rounded-xl bg-slate-50 border border-slate-200/80">
+                <div className="flex items-center gap-1 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setAutoPinMode((m) => (m === 'keep' ? 'off' : 'keep'))}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                      autoPinMode === 'keep'
+                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                        : 'bg-white border-slate-200 text-emerald-700 hover:bg-emerald-50'
+                    }`}
+                  >
+                    <Plus className="w-3 h-3" />
+                    Keep Subject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAutoPinMode((m) => (m === 'remove' ? 'off' : 'remove'))}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                      autoPinMode === 'remove'
+                        ? 'bg-rose-600 border-rose-600 text-white'
+                        : 'bg-white border-slate-200 text-rose-700 hover:bg-rose-50'
+                    }`}
+                  >
+                    <Minus className="w-3 h-3" />
+                    Remove BG
+                  </button>
+                  {autoPinMode !== 'off' && (
+                    <button
+                      type="button"
+                      onClick={() => setAutoPinMode('off')}
+                      className="px-2 py-1 rounded-lg text-[11px] font-medium text-slate-600 hover:bg-slate-200/60"
+                    >
+                      Tap Done
+                    </button>
+                  )}
+                </div>
+                {(keepSeeds.length > 0 || removeSeeds.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeepSeeds([]);
+                      setRemoveSeeds([]);
+                      runAutoPass(tolerance, feather, autoMode, [], []);
+                    }}
+                    className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 underline"
+                  >
+                    Reset Pins ({keepSeeds.length + removeSeeds.length})
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <div className="flex justify-between text-xs text-slate-600 mb-1">
-                    <span>Magic Tolerance</span>
+                    <span>{autoMode === 'smart' ? 'Cutoff Tightness' : 'Magic Tolerance'}</span>
                     <span className="font-mono">{tolerance}</span>
                   </div>
                   <input
@@ -1163,7 +1291,13 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                 </div>
               </div>
               <p className="text-[11px] text-slate-500">
-                Runs border-based auto background removal or tap pockets to clear them.
+                {autoPinMode === 'keep'
+                  ? 'Tap parts of the subject that were removed to keep them intact.'
+                  : autoPinMode === 'remove'
+                  ? 'Tap leftover background areas to erase them with smart edge detection.'
+                  : autoMode === 'smart'
+                  ? 'Tap Auto Remove BG for smart subject detection, or use Keep/Remove pins to refine.'
+                  : 'Runs border/color removal, or tap background pockets directly to clear them.'}
               </p>
             </div>
           )}

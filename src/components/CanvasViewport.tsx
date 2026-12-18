@@ -27,18 +27,26 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import {
   ensureAllDocumentImagesLoaded,
   fitTextLayerHeight,
+  getCachedCanvasOrImage,
   invalidateCanvasCaches,
   measureTextLayerHeight,
   renderBrushStroke,
   renderDocumentToCanvas,
+  softRefreshDocumentImages,
 } from '../engine/canvasRenderer';
 import {
   estimateSlideTimelineDurationMs,
   renderAnimatedSlideToCanvas,
 } from '../engine/presentationEngine';
+import {
+  collectDocumentVideoLayers,
+  getCachedVideoSource,
+} from '../engine/videoCache';
 import { computeFrameCellRect } from '../engine/framesData';
 import {
   BoundsRect,
@@ -66,14 +74,19 @@ import {
   blurRasterSegment,
   cloneOrHealSegment,
   constrainPointToRuler,
+  createBlankRasterLayer,
   createEmptySelection,
   createLiquifyField,
+  cropCanvasToNonTransparentBounds,
   docPointToLayerLocal,
   expandPointWithSymmetry,
+  extractLiquifyChangedBlobCanvas,
   floodFillRasterBucket,
+  isBleedModeActiveForTool,
   LiquifyField,
   paintPixelBrushSegment,
   paintSelectionStroke,
+  peekLiveBufferCanvas,
   PixelBrushStrokeSession,
   PixelSelectionState,
   renderLiquifiedCanvas,
@@ -117,6 +130,17 @@ export type GridOverlayMode = 'none' | 'thirds' | 'grid4' | 'grid8' | 'safezone'
 export interface LayerPatchItem {
   id: string;
   patch: Partial<LayerItem>;
+}
+
+export interface CroppedBleedLayerPayload {
+  tool: ExpertToolId;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+  canvas: HTMLCanvasElement;
+  replaceLayerId?: string | null;
 }
 
 interface CanvasViewportProps {
@@ -168,6 +192,7 @@ interface CanvasViewportProps {
     bufferCanvas: HTMLCanvasElement;
   } | null;
   onCommitExpertBuffer?: (layerId: string, isMask: boolean, dataUrl: string) => void;
+  onCommitExpertBleedLayer?: (payload: CroppedBleedLayerPayload) => string | null;
   onExpertCreateTextOrShape?: (kind: 'text' | 'shape', docX: number, docY: number) => void;
   onExportCanvasRef?: (canvas: HTMLCanvasElement | null) => void;
   onRenderTickChange?: (tick: number) => void;
@@ -284,6 +309,8 @@ type InteractionMode =
       tool: 'brush' | 'eraser' | 'smudge' | 'blur' | 'clone' | 'heal' | 'quick-mask';
       targetLayer?: RasterLayer;
       isMask: boolean;
+      bleedMode?: boolean;
+      replaceLayerId?: string | null;
       bufferCanvas?: HTMLCanvasElement;
       sampleCanvas?: HTMLCanvasElement;
       brushSession?: PixelBrushStrokeSession | null;
@@ -292,11 +319,14 @@ type InteractionMode =
       anchorDoc: { x: number; y: number };
       cloneOffset: { dx: number; dy: number };
       stepsDrawn: number;
+      startedAt: number;
+      preStrokeSnapshot?: ImageData;
     }
   | {
       kind: 'expert-gradient';
       targetLayer: RasterLayer;
       bufferCanvas: HTMLCanvasElement;
+      bleedMode?: boolean;
       startDoc: { x: number; y: number };
       curDoc: { x: number; y: number };
     }
@@ -419,6 +449,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onPickExpertColor,
   onEnsureExpertPaintTarget,
   onCommitExpertBuffer,
+  onCommitExpertBleedLayer,
   onExpertCreateTextOrShape,
   onExportCanvasRef,
   onRenderTickChange,
@@ -439,6 +470,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const pendingBrushCursorRef = useRef<{ x: number; y: number } | null>(null);
   const pendingLiquifyFlushRef = useRef(false);
   const drawOverlayRafRef = useRef<number | null>(null);
+  const bleedToolSessionRef = useRef<{ tool: ExpertToolId; layerId: string } | null>(null);
+  const bleedLivePreviewRef = useRef<{
+    replaceLayerId: string | null;
+    scratchCanvas: HTMLCanvasElement;
+  } | null>(null);
+  const pendingOverlayClearRef = useRef(false);
   const [cloneSourceDoc, setCloneSourceDoc] = useState<{ x: number; y: number }>(() => ({
     x: Math.round(doc.width * 0.4),
     y: Math.round(doc.height * 0.4),
@@ -458,7 +495,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     | null
   >(null);
   const [liquifySession, setLiquifySession] = useState<{
+    bleedMode: boolean;
     layerId: string;
+    targetLayer: RasterLayer;
     sourceCanvas: HTMLCanvasElement;
     bufferCanvas: HTMLCanvasElement;
     field: LiquifyField;
@@ -554,6 +593,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ? `${initialRestoredViewRef.current.docId}-${initialRestoredViewRef.current.width}x${initialRestoredViewRef.current.height}`
       : null
   );
+  const lastObservedBoxRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
 
   // Tap-and-hold (long press) state refs
   const longPressTimerRef = useRef<number | null>(null);
@@ -662,16 +702,27 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     hasFittedDocRef.current = key;
   }, [doc.id, doc.width, doc.height, fitToViewport]);
 
+  const lastResumeTsRef = useRef<number>(0);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
       const rect = el.getBoundingClientRect();
       if (rect.width < 10 || rect.height < 10) return;
-      setContainerSize({ w: Math.max(1, rect.width), h: Math.max(1, rect.height) });
+      const nextW = Math.max(1, rect.width);
+      const nextH = Math.max(1, rect.height);
+      const prev = lastObservedBoxRef.current;
+      const significantResize =
+        prev.w > 0 && (Math.abs(prev.w - nextW) > 24 || Math.abs(prev.h - nextH) > 24);
+      lastObservedBoxRef.current = { w: nextW, h: nextH };
+      setContainerSize({ w: nextW, h: nextH });
+      const resumingRecently = Date.now() - lastResumeTsRef.current < 1500;
       if (hasFittedDocRef.current !== `${doc.id}-${doc.width}x${doc.height}`) {
         fitToViewport();
         hasFittedDocRef.current = `${doc.id}-${doc.width}x${doc.height}`;
+      } else if (significantResize && !resumingRecently && modeRef.current.kind === 'idle') {
+        fitToViewport();
       }
     });
     ro.observe(el);
@@ -723,36 +774,57 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     canvasRotationEnabled,
   ]);
 
-  // Fast, non-destructive resume: avoid cache wipes on focus and flush viewport view on backgrounding
+  // Fast, zero-flicker non-destructive resume across browser tab switch & Android Capacitor APK backgrounding
   useEffect(() => {
     let active = true;
     let wasHidden = document.visibilityState === 'hidden';
+    let refreshingPromise: Promise<void> | null = null;
 
     const softVerifyImages = () => {
-      if (!active) return;
-      ensureAllDocumentImagesLoaded(docSnapshotRef.current, false)
+      if (!active || refreshingPromise) return;
+      lastResumeTsRef.current = Date.now();
+      refreshingPromise = softRefreshDocumentImages(docSnapshotRef.current)
         .then(() => {
-          if (active) setRenderTick((t) => t + 1);
+          if (!active) return;
+          setRenderTick((t) => t + 1);
+          // Second rAF repaint ensures WebView Skia/GPU bitmap backing flushes cleanly
+          window.requestAnimationFrame(() => {
+            if (active) setRenderTick((t) => t + 1);
+          });
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          refreshingPromise = null;
+        });
     };
 
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         wasHidden = true;
         saveSessionView(viewSnapshotRef.current);
-      } else if (document.visibilityState === 'visible' && wasHidden) {
-        wasHidden = false;
-        softVerifyImages();
+      } else if (document.visibilityState === 'visible') {
+        if (wasHidden) {
+          wasHidden = false;
+          softVerifyImages();
+        }
       }
     };
 
+    const onWindowFocus = () => {
+      if (wasHidden) {
+        wasHidden = false;
+      }
+      softVerifyImages();
+    };
+
     const onPageHide = () => {
+      wasHidden = true;
       saveSessionView(viewSnapshotRef.current);
     };
 
     const onPageShow = (ev: PageTransitionEvent) => {
-      if (ev.persisted) {
+      if (ev.persisted || wasHidden) {
+        wasHidden = false;
         softVerifyImages();
       }
     };
@@ -763,16 +835,50 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     };
     const onContextRestored = () => {
       if (!active) return;
-      invalidateCanvasCaches(true);
-      setRenderTick((t) => t + 1);
-      ensureAllDocumentImagesLoaded(docSnapshotRef.current, true)
-        .then(() => {
-          if (active) setRenderTick((t) => t + 1);
-        })
-        .catch(() => {});
+      softVerifyImages();
     };
 
+    let capAppStateHandle: { remove: () => Promise<void> } | null = null;
+    let capResumeHandle: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      try {
+        Promise.resolve(
+          CapacitorApp.addListener('appStateChange', (state) => {
+            if (!active) return;
+            if (!state.isActive) {
+              wasHidden = true;
+              saveSessionView(viewSnapshotRef.current);
+            } else {
+              wasHidden = false;
+              softVerifyImages();
+            }
+          })
+        )
+          .then((h) => {
+            if (active) capAppStateHandle = h;
+            else h.remove().catch(() => {});
+          })
+          .catch(() => {});
+
+        Promise.resolve(
+          CapacitorApp.addListener('resume', () => {
+            if (!active) return;
+            wasHidden = false;
+            softVerifyImages();
+          })
+        )
+          .then((h) => {
+            if (active) capResumeHandle = h;
+            else h.remove().catch(() => {});
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore if Capacitor App plugin isn't bound
+      }
+    }
+
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onWindowFocus);
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('pageshow', onPageShow);
     canvas?.addEventListener('contextlost', onContextLost);
@@ -788,7 +894,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         window.cancelAnimationFrame(drawOverlayRafRef.current);
         drawOverlayRafRef.current = null;
       }
+      capAppStateHandle?.remove().catch(() => {});
+      capResumeHandle?.remove().catch(() => {});
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
       canvas?.removeEventListener('contextlost', onContextLost);
@@ -806,27 +915,95 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const activeVideos = collectDocumentVideoLayers({
+      ...doc,
+      layers: doc.layers.filter((l) => l.visible && l.opacity > 0.01),
+    });
+    activeVideos.forEach((vl) => {
+      const el = getCachedVideoSource(vl, () => setRenderTick((t) => t + 1));
+      if (!el) return;
+      el.muted = vl.muted;
+      el.loop = vl.loop;
+      el.volume = Math.max(0, Math.min(1, vl.volume));
+      if (vl.playing !== false) {
+        if (el.paused) {
+          el.play().catch(() => {});
+        }
+      } else if (!el.paused) {
+        el.pause();
+      }
+    });
+
+    const hasAnimatedClipart = (items: LayerItem[]): boolean =>
+      items.some(
+        (l) =>
+          l.visible &&
+          l.opacity > 0.01 &&
+          ((l.type === 'svg' && l.clipartAnim && l.clipartAnim.kind !== 'none') ||
+            (l.type === 'group' && hasAnimatedClipart(l.children)))
+      );
+
+    const needsLiveTicker =
+      studioMode === 'design' &&
+      (hasAnimatedClipart(doc.layers) || activeVideos.some((v) => v.playing !== false));
+
     let cancelled = false;
-    const draw = () => {
+    let liveRafId: number | null = null;
+    const startTs = performance.now();
+
+    const draw = (animTimeMs = 0) => {
       if (cancelled) return;
+      const curLiquify = liquifySessionRef.current;
+      const liveBleed = bleedLivePreviewRef.current;
+      let renderDoc = doc;
+      if (curLiquify?.bleedMode && curLiquify.dirty) {
+        renderDoc = { ...doc, layers: [] };
+      } else if (liveBleed?.replaceLayerId) {
+        renderDoc = {
+          ...doc,
+          layers: doc.layers.filter((l) => l.id !== liveBleed.replaceLayerId),
+        };
+      }
       renderDocumentToCanvas(
         ctx,
-        doc,
+        renderDoc,
         () => setRenderTick((t) => t + 1),
-        studioMode === 'expert' ? channelVisibility : undefined
+        studioMode === 'expert' ? channelVisibility : undefined,
+        animTimeMs
       );
+      if (
+        pendingOverlayClearRef.current &&
+        !bleedLivePreviewRef.current &&
+        !(curLiquify?.bleedMode && curLiquify.dirty)
+      ) {
+        pendingOverlayClearRef.current = false;
+        const ov = strokeOverlayRef.current;
+        ov?.getContext('2d')?.clearRect(0, 0, ov.width, ov.height);
+      }
     };
-    draw();
+
+    if (needsLiveTicker) {
+      const step = (now: number) => {
+        if (cancelled) return;
+        draw(Math.max(1, now - startTs));
+        liveRafId = window.requestAnimationFrame(step);
+      };
+      liveRafId = window.requestAnimationFrame(step);
+    } else {
+      draw(0);
+    }
+
     if (!fontsCheckedRef.current && typeof document !== 'undefined' && document.fonts?.status !== 'loaded') {
       document.fonts.ready.then(() => {
         fontsCheckedRef.current = true;
-        draw();
+        if (!needsLiveTicker) draw(0);
       });
     } else {
       fontsCheckedRef.current = true;
     }
     return () => {
       cancelled = true;
+      if (liveRafId !== null) window.cancelAnimationFrame(liveRafId);
     };
   }, [doc, renderTick, studioMode, channelVisibility, onExportCanvasRef, slidePreviewRunId]);
 
@@ -909,17 +1086,38 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
     if (studioMode !== 'expert' || expertTool !== 'liquify') {
       const cur = liquifySessionRef.current;
-      if (cur && cur.dirty) {
-        const ctx = cur.bufferCanvas.getContext('2d');
-        if (ctx) {
-          ctx.clearRect(0, 0, cur.bufferCanvas.width, cur.bufferCanvas.height);
-          ctx.drawImage(cur.sourceCanvas, 0, 0);
+      if (cur) {
+        if (cur.bleedMode) {
+          const ov = strokeOverlayRef.current;
+          ov?.getContext('2d')?.clearRect(0, 0, ov.width, ov.height);
+          setLiquifySession(null);
           setRenderTick((t) => t + 1);
+        } else {
+          if (cur.dirty) {
+            const ctx = cur.bufferCanvas.getContext('2d');
+            if (ctx) {
+              ctx.clearRect(0, 0, cur.bufferCanvas.width, cur.bufferCanvas.height);
+              ctx.drawImage(cur.sourceCanvas, 0, 0);
+              setRenderTick((t) => t + 1);
+            }
+          }
+          setLiquifySession(null);
         }
       }
-      if (cur) setLiquifySession(null);
     }
-  }, [studioMode, expertTool]);
+    if (
+      studioMode !== 'expert' ||
+      editingMaskLayerId ||
+      !isBleedModeActiveForTool(expertTool, expertBrush)
+    ) {
+      bleedToolSessionRef.current = null;
+    } else if (
+      bleedToolSessionRef.current &&
+      bleedToolSessionRef.current.tool !== expertTool
+    ) {
+      bleedToolSessionRef.current = null;
+    }
+  }, [studioMode, expertTool, editingMaskLayerId, expertBrush]);
 
   useEffect(() => {
     const ov = strokeOverlayRef.current;
@@ -1048,7 +1246,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const startHandleInteraction = (
     e: React.PointerEvent,
-    handleType: 'resize' | 'rotate',
+    handleType: 'resize' | 'rotate' | 'drag',
     layer: LayerItem,
     handle?: HandleDirection
   ) => {
@@ -1056,6 +1254,18 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     clearLongPress();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     const pt = clientToDoc(e.clientX, e.clientY);
+    if (handleType === 'drag') {
+      if (layer.locked) return;
+      modeRef.current = {
+        kind: 'drag',
+        items: [{ id: layer.id, origX: layer.x, origY: layer.y }],
+        origBounds: getMultiLayerBounds([layer]),
+        startDocX: pt.x,
+        startDocY: pt.y,
+        moved: false,
+      };
+      return;
+    }
     if (handleType === 'resize' && handle) {
       const isCorner = handle.length === 2;
       const isCurvedText = layer.type === 'text' && (layer.curveAngle ?? 0) !== 0;
@@ -1063,6 +1273,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         isCorner &&
         (layer.type === 'svg' ||
           layer.type === 'image' ||
+          layer.type === 'video' ||
           layer.type === 'group' ||
           isCurvedText);
       modeRef.current = {
@@ -1185,6 +1396,31 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       if (modeRef.current.kind === 'draw') {
         const ov = strokeOverlayRef.current;
         ov?.getContext('2d')?.clearRect(0, 0, ov.width, ov.height);
+      } else if (
+        modeRef.current.kind === 'expert-stroke' &&
+        modeRef.current.bleedMode &&
+        Date.now() - modeRef.current.startedAt < 280 &&
+        modeRef.current.stepsDrawn <= 3
+      ) {
+        bleedLivePreviewRef.current = null;
+        pendingOverlayClearRef.current = false;
+        const ov = strokeOverlayRef.current;
+        ov?.getContext('2d')?.clearRect(0, 0, ov.width, ov.height);
+        setRenderTick((t) => t + 1);
+      } else if (
+        modeRef.current.kind === 'expert-stroke' &&
+        modeRef.current.bufferCanvas &&
+        modeRef.current.preStrokeSnapshot &&
+        Date.now() - modeRef.current.startedAt < 280 &&
+        modeRef.current.stepsDrawn <= 3
+      ) {
+        const bctx = modeRef.current.bufferCanvas.getContext('2d');
+        if (bctx) {
+          bctx.putImageData(modeRef.current.preStrokeSnapshot, 0, 0);
+          setRenderTick((t) => t + 1);
+        }
+      } else if (modeRef.current.kind === 'expert-gradient') {
+        setExpertPreviewShape(null);
       }
       setMarqueeBox(null);
       const pts = Array.from(pointersRef.current.values());
@@ -1343,11 +1579,64 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           anchorDoc: docPt,
           cloneOffset: { dx: 0, dy: 0 },
           stepsDrawn: 1,
+          startedAt: Date.now(),
         };
         return;
       }
 
+      const isCroppedBleedMode = (tool: ExpertToolId): boolean =>
+        tool !== 'eraser' &&
+        !editingMaskLayerId &&
+        Boolean(onCommitExpertBleedLayer) &&
+        isBleedModeActiveForTool(tool, expertBrush);
+
+      const syncOverlayFromCanvas = (srcCanvas: HTMLCanvasElement) => {
+        const ov = strokeOverlayRef.current;
+        const octx = ov?.getContext('2d');
+        if (ov && octx) {
+          octx.clearRect(0, 0, ov.width, ov.height);
+          octx.drawImage(srcCanvas, 0, 0);
+        }
+      };
+
       if (expertTool === 'bucket') {
+        if (isCroppedBleedMode('bucket')) {
+          const work = document.createElement('canvas');
+          work.width = doc.width;
+          work.height = doc.height;
+          const identityLayer = createBlankRasterLayer(doc.width, doc.height, 'Bucket Fill');
+          const sampleRef =
+            canvasRef.current ??
+            buildLayersCompositeCanvas({ includeBackground: !doc.transparentBackground });
+          const changed = floodFillRasterBucket(
+            work,
+            sampleRef,
+            identityLayer,
+            docPt.x,
+            docPt.y,
+            expertBrush.color,
+            expertBrush.opacity,
+            expertBrush.bucketTolerance,
+            expertBrush.bucketContiguous,
+            false,
+            pixelSelection ?? null
+          );
+          if (changed) {
+            const cropped = cropCanvasToNonTransparentBounds(work, 1);
+            if (cropped) {
+              onCommitExpertBleedLayer?.({
+                tool: 'bucket',
+                x: cropped.x,
+                y: cropped.y,
+                width: cropped.width,
+                height: cropped.height,
+                dataUrl: cropped.dataUrl,
+                canvas: cropped.canvas,
+              });
+            }
+          }
+          return;
+        }
         const target = onEnsureExpertPaintTarget?.();
         if (!target) return;
         const local = docPointToLayerLocal(docPt.x, docPt.y, target.layer);
@@ -1376,6 +1665,29 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       }
 
       if (expertTool === 'gradient') {
+        if (isCroppedBleedMode('gradient')) {
+          const work = document.createElement('canvas');
+          work.width = doc.width;
+          work.height = doc.height;
+          const identityLayer = createBlankRasterLayer(doc.width, doc.height, 'Gradient Bleed');
+          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          modeRef.current = {
+            kind: 'expert-gradient',
+            targetLayer: identityLayer,
+            bufferCanvas: work,
+            bleedMode: true,
+            startDoc: docPt,
+            curDoc: docPt,
+          };
+          setExpertPreviewShape({
+            kind: 'gradient',
+            x1: docPt.x,
+            y1: docPt.y,
+            x2: docPt.x,
+            y2: docPt.y,
+          });
+          return;
+        }
         const target = onEnsureExpertPaintTarget?.();
         if (!target) return;
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -1383,6 +1695,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           kind: 'expert-gradient',
           targetLayer: target.layer,
           bufferCanvas: target.bufferCanvas,
+          bleedMode: false,
           startDoc: docPt,
           curDoc: docPt,
         };
@@ -1397,43 +1710,87 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       }
 
       if (expertTool === 'liquify') {
+        if (isCroppedBleedMode('liquify')) {
+          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          let session = liquifySessionRef.current;
+          if (!session || !session.bleedMode) {
+            const srcCopy =
+              buildLayersCompositeCanvas({ includeBackground: false }) ??
+              (() => {
+                const blank = document.createElement('canvas');
+                blank.width = doc.width;
+                blank.height = doc.height;
+                return blank;
+              })();
+            const bufCopy = document.createElement('canvas');
+            bufCopy.width = doc.width;
+            bufCopy.height = doc.height;
+            bufCopy.getContext('2d')?.drawImage(srcCopy, 0, 0);
+            const identityLayer = createBlankRasterLayer(doc.width, doc.height, 'Liquify Warp');
+            session = {
+              bleedMode: true,
+              layerId: '__bleed_liquify__',
+              targetLayer: identityLayer,
+              sourceCanvas: srcCopy,
+              bufferCanvas: bufCopy,
+              field: createLiquifyField(doc.width, doc.height),
+              dirty: false,
+            };
+            liquifySessionRef.current = session;
+            setLiquifySession(session);
+          }
+          if (expertBrush.liquifyMode !== 'push') {
+            const loc = docPointToLayerLocal(docPt.x, docPt.y, session.targetLayer);
+            strokeLiquifyField(
+              session.field,
+              loc.x,
+              loc.y,
+              loc.x,
+              loc.y,
+              expertBrush.liquifyMode,
+              expertBrush.size / 2,
+              expertBrush.liquifyStrength,
+              pixelSelection ?? null,
+              session.targetLayer
+            );
+            const wasDirty = session.dirty;
+            session.dirty = true;
+            renderLiquifiedCanvas(session.sourceCanvas, session.bufferCanvas, session.field);
+            syncOverlayFromCanvas(session.bufferCanvas);
+            if (!wasDirty) {
+              setLiquifySession({ ...session });
+            }
+            setRenderTick((t) => t + 1);
+          }
+          modeRef.current = {
+            kind: 'expert-liquify',
+            targetLayer: session.targetLayer,
+            bufferCanvas: session.bufferCanvas,
+            lastDoc: docPt,
+          };
+          setBrushCursorDoc(docPt);
+          return;
+        }
         const target = onEnsureExpertPaintTarget?.();
         if (!target || target.isMask) return;
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
         let session = liquifySessionRef.current;
-        if (!session || session.layerId !== target.layer.id) {
+        if (!session || session.bleedMode || session.layerId !== target.layer.id) {
           const srcCopy = document.createElement('canvas');
           srcCopy.width = target.bufferCanvas.width;
           srcCopy.height = target.bufferCanvas.height;
           const sctx = srcCopy.getContext('2d');
-          if (sctx) {
-            if (expertBrush.liquifySampleAll) {
-              const comp = buildLayersCompositeCanvas({ includeBackground: false });
-              if (comp) {
-                sctx.save();
-                sctx.translate(target.layer.width / 2, target.layer.height / 2);
-                sctx.scale(target.layer.flipX ? -1 : 1, target.layer.flipY ? -1 : 1);
-                sctx.rotate((-target.layer.rotation * Math.PI) / 180);
-                sctx.translate(
-                  -(target.layer.x + target.layer.width / 2),
-                  -(target.layer.y + target.layer.height / 2)
-                );
-                sctx.drawImage(comp, 0, 0);
-                sctx.restore();
-              } else {
-                sctx.drawImage(target.bufferCanvas, 0, 0);
-              }
-            } else {
-              sctx.drawImage(target.bufferCanvas, 0, 0);
-            }
-          }
+          sctx?.drawImage(target.bufferCanvas, 0, 0);
           session = {
+            bleedMode: false,
             layerId: target.layer.id,
+            targetLayer: target.layer,
             sourceCanvas: srcCopy,
             bufferCanvas: target.bufferCanvas,
             field: createLiquifyField(target.bufferCanvas.width, target.bufferCanvas.height),
             dirty: false,
           };
+          liquifySessionRef.current = session;
           setLiquifySession(session);
         }
         if (expertBrush.liquifyMode !== 'push') {
@@ -1450,8 +1807,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             pixelSelection ?? null,
             target.layer
           );
+          const wasDirty = session.dirty;
           session.dirty = true;
           renderLiquifiedCanvas(session.sourceCanvas, session.bufferCanvas, session.field);
+          if (!wasDirty) {
+            setLiquifySession({ ...session });
+          }
           setRenderTick((t) => t + 1);
         }
         modeRef.current = {
@@ -1477,53 +1838,110 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           setClonePickArmed(false);
           return;
         }
-        const target = onEnsureExpertPaintTarget?.();
-        if (!target) return;
+
+        const useBleedScratch = isCroppedBleedMode(expertTool);
+        let targetLayer: RasterLayer;
+        let isMask = false;
+        let bufferCanvas: HTMLCanvasElement;
+        let replaceLayerId: string | null = null;
+
+        if (useBleedScratch) {
+          const curSess = bleedToolSessionRef.current;
+          const existingLayer =
+            curSess && curSess.tool === expertTool
+              ? doc.layers.find(
+                  (l): l is RasterLayer =>
+                    l.id === curSess.layerId &&
+                    l.type === 'raster' &&
+                    l.visible &&
+                    !l.locked &&
+                    l.rotation === 0 &&
+                    !l.flipX &&
+                    !l.flipY
+                )
+              : undefined;
+          replaceLayerId = existingLayer?.id ?? null;
+          targetLayer = createBlankRasterLayer(doc.width, doc.height, 'Bleed Scratch');
+          bufferCanvas = document.createElement('canvas');
+          bufferCanvas.width = doc.width;
+          bufferCanvas.height = doc.height;
+          if (existingLayer) {
+            const bctx = bufferCanvas.getContext('2d');
+            const srcEl =
+              peekLiveBufferCanvas(`raster:${existingLayer.id}`) ??
+              getCachedCanvasOrImage(existingLayer.srcDataUrl);
+            if (bctx && srcEl) {
+              bctx.drawImage(
+                srcEl,
+                existingLayer.x,
+                existingLayer.y,
+                existingLayer.width,
+                existingLayer.height
+              );
+            }
+          }
+          bleedLivePreviewRef.current = { replaceLayerId, scratchCanvas: bufferCanvas };
+          pendingOverlayClearRef.current = false;
+          syncOverlayFromCanvas(bufferCanvas);
+          if (replaceLayerId) {
+            setRenderTick((t) => t + 1);
+          }
+        } else {
+          const target = onEnsureExpertPaintTarget?.();
+          if (!target) return;
+          targetLayer = target.layer;
+          isMask = target.isMask;
+          bufferCanvas = target.bufferCanvas;
+        }
+
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
 
         let sampleCanvas: HTMLCanvasElement | undefined;
         if (expertTool === 'clone' || expertTool === 'heal') {
-          sampleCanvas = document.createElement('canvas');
-          sampleCanvas.width = doc.width;
-          sampleCanvas.height = doc.height;
-          const sctx = sampleCanvas.getContext('2d');
-          if (sctx) {
-            if (expertBrush.cloneSampleAll && canvasRef.current) {
-              sctx.drawImage(canvasRef.current, 0, 0);
-            } else {
-              const cx = target.layer.x + target.layer.width / 2;
-              const cy = target.layer.y + target.layer.height / 2;
+          if (expertBrush.cloneSampleAll) {
+            sampleCanvas =
+              buildLayersCompositeCanvas({
+                includeBackground: false,
+                excludeLayerId: replaceLayerId ?? undefined,
+              }) ?? undefined;
+          } else {
+            sampleCanvas = document.createElement('canvas');
+            sampleCanvas.width = doc.width;
+            sampleCanvas.height = doc.height;
+            const sctx = sampleCanvas.getContext('2d');
+            if (sctx) {
+              const cx = targetLayer.x + targetLayer.width / 2;
+              const cy = targetLayer.y + targetLayer.height / 2;
               sctx.translate(cx, cy);
-              sctx.rotate((target.layer.rotation * Math.PI) / 180);
-              sctx.scale(target.layer.flipX ? -1 : 1, target.layer.flipY ? -1 : 1);
+              sctx.rotate((targetLayer.rotation * Math.PI) / 180);
+              sctx.scale(targetLayer.flipX ? -1 : 1, targetLayer.flipY ? -1 : 1);
               sctx.drawImage(
-                target.bufferCanvas,
-                -target.layer.width / 2,
-                -target.layer.height / 2,
-                target.layer.width,
-                target.layer.height
+                bufferCanvas,
+                -targetLayer.width / 2,
+                -targetLayer.height / 2,
+                targetLayer.width,
+                targetLayer.height
               );
             }
           }
-        } else if (!target.isMask) {
+        } else if (!isMask) {
           const wantsCrossLayer =
             (expertTool === 'brush' && Boolean(expertBrush.brushBleedLayers)) ||
             (expertTool === 'eraser' && Boolean(expertBrush.eraserBleedLayers)) ||
-            (expertTool === 'smudge' && expertBrush.smudgeSampleAll !== false) ||
-            (expertTool === 'blur' && expertBrush.blurSampleAll !== false);
+            (expertTool === 'smudge' && Boolean(expertBrush.smudgeSampleAll)) ||
+            (expertTool === 'blur' && Boolean(expertBrush.blurSampleAll));
           if (wantsCrossLayer) {
             sampleCanvas =
               buildLayersCompositeCanvas({
                 includeBackground: false,
-                excludeLayerId:
-                  expertTool === 'brush' || expertTool === 'eraser' ? target.layer.id : undefined,
+                excludeLayerId: replaceLayerId ?? targetLayer.id,
               }) ?? undefined;
           }
         }
 
         const brushSession =
           expertTool === 'brush' || expertTool === 'eraser'
-            ? beginPixelBrushStroke(target.bufferCanvas)
+            ? beginPixelBrushStroke(bufferCanvas)
             : undefined;
         const smudgeSession = expertTool === 'smudge' ? beginSmudgeStroke() : undefined;
 
@@ -1540,6 +1958,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           radialMirror: true,
           guideRadius: 260,
         };
+        const preStrokeSnapshot = useBleedScratch
+          ? undefined
+          : bufferCanvas
+              .getContext('2d')
+              ?.getImageData(0, 0, bufferCanvas.width, bufferCanvas.height);
+
         const startPt = constrainPointToRuler(docPt, docPt, rulerCfg, doc.width, doc.height);
 
         if (expertTool === 'brush' || expertTool === 'eraser') {
@@ -1549,11 +1973,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               : Boolean(expertBrush.brushBleedLayers);
           const symPts = expandPointWithSymmetry(startPt, rulerCfg, doc.width, doc.height);
           for (let i = 0; i < symPts.length; i++) {
-            const loc = docPointToLayerLocal(symPts[i].x, symPts[i].y, target.layer);
-            paintPixelBrushSegment(target.bufferCanvas, target.layer, loc, loc, expertBrush, {
+            const loc = docPointToLayerLocal(symPts[i].x, symPts[i].y, targetLayer);
+            paintPixelBrushSegment(bufferCanvas, targetLayer, loc, loc, expertBrush, {
               erase: expertTool === 'eraser',
-              maskMode: target.isMask,
-              alphaLock: target.layer.alphaLock,
+              maskMode: isMask,
+              alphaLock: !useBleedScratch && targetLayer.alphaLock,
               selection: pixelSelection ?? null,
               session: brushSession,
               branchIndex: i,
@@ -1561,30 +1985,32 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               sampleCanvas: sampleCanvas ?? null,
             });
           }
-          setRenderTick((t) => t + 1);
+          if (useBleedScratch) syncOverlayFromCanvas(bufferCanvas);
+          else setRenderTick((t) => t + 1);
         } else if (expertTool === 'blur') {
           const symPts = expandPointWithSymmetry(startPt, rulerCfg, doc.width, doc.height);
           for (let i = 0; i < symPts.length; i++) {
-            const loc = docPointToLayerLocal(symPts[i].x, symPts[i].y, target.layer);
+            const loc = docPointToLayerLocal(symPts[i].x, symPts[i].y, targetLayer);
             blurRasterSegment(
-              target.bufferCanvas,
-              target.layer,
+              bufferCanvas,
+              targetLayer,
               loc,
               loc,
               expertBrush.size,
               expertBrush.blurStrength,
-              target.layer.alphaLock,
+              !useBleedScratch && targetLayer.alphaLock,
               pixelSelection ?? null,
               sampleCanvas ?? null
             );
           }
-          setRenderTick((t) => t + 1);
+          if (useBleedScratch) syncOverlayFromCanvas(bufferCanvas);
+          else setRenderTick((t) => t + 1);
         } else if ((expertTool === 'clone' || expertTool === 'heal') && sampleCanvas) {
-          const loc = docPointToLayerLocal(startPt.x, startPt.y, target.layer);
+          const loc = docPointToLayerLocal(startPt.x, startPt.y, targetLayer);
           cloneOrHealSegment(
-            target.bufferCanvas,
+            bufferCanvas,
             sampleCanvas,
-            target.layer,
+            targetLayer,
             loc,
             loc,
             cloneOffset,
@@ -1592,19 +2018,22 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             expertBrush.opacity,
             expertBrush.hardness,
             expertTool === 'heal',
-            target.layer.alphaLock,
+            !useBleedScratch && targetLayer.alphaLock,
             pixelSelection ?? null
           );
-          setRenderTick((t) => t + 1);
+          if (useBleedScratch) syncOverlayFromCanvas(bufferCanvas);
+          else setRenderTick((t) => t + 1);
         }
 
         setBrushCursorDoc(startPt);
         modeRef.current = {
           kind: 'expert-stroke',
           tool: expertTool,
-          targetLayer: target.layer,
-          isMask: target.isMask,
-          bufferCanvas: target.bufferCanvas,
+          targetLayer,
+          isMask,
+          bleedMode: useBleedScratch,
+          replaceLayerId,
+          bufferCanvas,
           sampleCanvas,
           brushSession,
           smudgeSession,
@@ -1612,6 +2041,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           anchorDoc: startPt,
           cloneOffset,
           stepsDrawn: 1,
+          startedAt: Date.now(),
+          preStrokeSnapshot,
         };
         return;
       }
@@ -2183,22 +2614,38 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         pixelSelection ?? null,
         mode.targetLayer
       );
+      const becameDirty = !sess.dirty;
       sess.dirty = true;
       mode.lastDoc = docPt;
       pendingBrushCursorRef.current = docPt;
       pendingLiquifyFlushRef.current = true;
+      if (becameDirty) {
+        setLiquifySession({ ...sess });
+      }
       if (strokeUiRafRef.current === null) {
         strokeUiRafRef.current = window.requestAnimationFrame(() => {
           strokeUiRafRef.current = null;
           if (pendingLiquifyFlushRef.current) {
             pendingLiquifyFlushRef.current = false;
             const cur = liquifySessionRef.current;
-            if (cur) renderLiquifiedCanvas(cur.sourceCanvas, cur.bufferCanvas, cur.field);
+            if (cur) {
+              renderLiquifiedCanvas(cur.sourceCanvas, cur.bufferCanvas, cur.field);
+              if (cur.bleedMode) {
+                const ov = strokeOverlayRef.current;
+                const octx = ov?.getContext('2d');
+                if (ov && octx) {
+                  octx.clearRect(0, 0, ov.width, ov.height);
+                  octx.drawImage(cur.bufferCanvas, 0, 0);
+                }
+              }
+            }
           }
           if (pendingBrushCursorRef.current) {
             setBrushCursorDoc(pendingBrushCursorRef.current);
           }
-          setRenderTick((t) => t + 1);
+          if (!liquifySessionRef.current?.bleedMode || becameDirty) {
+            setRenderTick((t) => t + 1);
+          }
         });
       }
       return;
@@ -2240,6 +2687,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       if (!mode.targetLayer || !mode.bufferCanvas) return;
       const symPrev = expandPointWithSymmetry(prevPt, rulerCfg, doc.width, doc.height);
       const symNext = expandPointWithSymmetry(nextPt, rulerCfg, doc.width, doc.height);
+      const alphaLocked = !mode.bleedMode && mode.targetLayer.alphaLock;
 
       for (let i = 0; i < symNext.length; i++) {
         const l0 = docPointToLayerLocal(symPrev[i]?.x ?? prevPt.x, symPrev[i]?.y ?? prevPt.y, mode.targetLayer);
@@ -2252,7 +2700,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           paintPixelBrushSegment(mode.bufferCanvas, mode.targetLayer, l0, l1, expertBrush, {
             erase: mode.tool === 'eraser',
             maskMode: mode.isMask,
-            alphaLock: mode.targetLayer.alphaLock,
+            alphaLock: alphaLocked,
             selection: pixelSelection ?? null,
             session: mode.brushSession,
             branchIndex: i,
@@ -2267,7 +2715,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             l1,
             expertBrush.size,
             expertBrush.smudgeStrength,
-            mode.targetLayer.alphaLock,
+            alphaLocked,
             pixelSelection ?? null,
             mode.smudgeSession,
             i,
@@ -2281,7 +2729,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             l1,
             expertBrush.size,
             expertBrush.blurStrength,
-            mode.targetLayer.alphaLock,
+            alphaLocked,
             pixelSelection ?? null,
             mode.sampleCanvas ?? null
           );
@@ -2297,7 +2745,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             expertBrush.opacity,
             expertBrush.hardness,
             mode.tool === 'heal',
-            mode.targetLayer.alphaLock,
+            alphaLocked,
             pixelSelection ?? null
           );
         }
@@ -2318,7 +2766,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           if (pendingBrushCursorRef.current) {
             setBrushCursorDoc(pendingBrushCursorRef.current);
           }
-          setRenderTick((t) => t + 1);
+          const curMode = modeRef.current;
+          if (curMode.kind === 'expert-stroke' && curMode.bleedMode && curMode.bufferCanvas) {
+            const ov = strokeOverlayRef.current;
+            const octx = ov?.getContext('2d');
+            if (ov && octx) {
+              octx.clearRect(0, 0, ov.width, ov.height);
+              octx.drawImage(curMode.bufferCanvas, 0, 0);
+            }
+          } else {
+            setRenderTick((t) => t + 1);
+          }
         });
       }
       return;
@@ -2823,7 +3281,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       const gradSampleCanvas = expertBrush.gradientBleedLayers
         ? buildLayersCompositeCanvas({
             includeBackground: false,
-            excludeLayerId: mode.targetLayer.id,
+            excludeLayerId: mode.bleedMode ? undefined : mode.targetLayer.id,
           })
         : null;
       applyInteractiveGradientToBuffer(
@@ -2835,18 +3293,33 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         expertBrush.secondaryColor,
         expertBrush.gradientKind,
         expertBrush.opacity,
-        mode.targetLayer.alphaLock,
+        !mode.bleedMode && mode.targetLayer.alphaLock,
         pixelSelection ?? null,
         Boolean(expertBrush.gradientFadeToTransparent),
         gradSampleCanvas,
         expertBrush.bleedMix ?? 55
       );
-      setRenderTick((t) => t + 1);
-      onCommitExpertBuffer?.(
-        mode.targetLayer.id,
-        false,
-        mode.bufferCanvas.toDataURL('image/png')
-      );
+      if (mode.bleedMode) {
+        const cropped = cropCanvasToNonTransparentBounds(mode.bufferCanvas, 1);
+        if (cropped) {
+          onCommitExpertBleedLayer?.({
+            tool: 'gradient',
+            x: cropped.x,
+            y: cropped.y,
+            width: cropped.width,
+            height: cropped.height,
+            dataUrl: cropped.dataUrl,
+            canvas: cropped.canvas,
+          });
+        }
+      } else {
+        setRenderTick((t) => t + 1);
+        onCommitExpertBuffer?.(
+          mode.targetLayer.id,
+          false,
+          mode.bufferCanvas.toDataURL('image/png')
+        );
+      }
       return;
     }
 
@@ -2895,14 +3368,44 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         const cur = liquifySessionRef.current;
         if (cur) {
           renderLiquifiedCanvas(cur.sourceCanvas, cur.bufferCanvas, cur.field);
-          setRenderTick((t) => t + 1);
+          if (cur.bleedMode) {
+            const ov = strokeOverlayRef.current;
+            const octx = ov?.getContext('2d');
+            if (ov && octx) {
+              octx.clearRect(0, 0, ov.width, ov.height);
+              octx.drawImage(cur.bufferCanvas, 0, 0);
+            }
+          } else {
+            setRenderTick((t) => t + 1);
+          }
         }
       }
       return;
     }
 
     if (mode.kind === 'expert-stroke') {
-      if (mode.tool !== 'quick-mask' && mode.targetLayer && mode.bufferCanvas && mode.stepsDrawn > 0) {
+      if (mode.bleedMode && mode.tool !== 'quick-mask' && mode.bufferCanvas) {
+        const cropped =
+          mode.stepsDrawn > 0 ? cropCanvasToNonTransparentBounds(mode.bufferCanvas, 2) : null;
+        bleedLivePreviewRef.current = null;
+        pendingOverlayClearRef.current = true;
+        if (cropped) {
+          const committedId = onCommitExpertBleedLayer?.({
+            tool: mode.tool,
+            x: cropped.x,
+            y: cropped.y,
+            width: cropped.width,
+            height: cropped.height,
+            dataUrl: cropped.dataUrl,
+            canvas: cropped.canvas,
+            replaceLayerId: mode.replaceLayerId,
+          });
+          if (committedId) {
+            bleedToolSessionRef.current = { tool: mode.tool, layerId: committedId };
+          }
+        }
+        setRenderTick((t) => t + 1);
+      } else if (mode.tool !== 'quick-mask' && mode.targetLayer && mode.bufferCanvas && mode.stepsDrawn > 0) {
         setRenderTick((t) => t + 1);
         onCommitExpertBuffer?.(
           mode.targetLayer.id,
@@ -3110,7 +3613,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         e.preventDefault();
         if (e.dataTransfer.files?.length) onDropFiles(e.dataTransfer.files);
       }}
-      className={`relative flex-1 w-full h-full overflow-hidden studio-dot-grid select-none touch-none flex items-center justify-center ${
+      className={`relative flex-1 min-h-0 w-full overflow-hidden studio-dot-grid select-none touch-none flex items-center justify-center ${
         eyedropperActive || (studioMode === 'expert' && expertTool !== 'transform')
           ? 'cursor-crosshair'
           : drawSettings.active
@@ -3812,6 +4315,31 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 <RotateCw style={{ width: 14 / zoom, height: 14 / zoom }} />
               </div>
             </div>
+
+            {/* Canva-style Drag Handle on Small Elements */}
+            {!singleSelectedLayer.locked &&
+              Math.min(singleSelectedLayer.width * zoom, singleSelectedLayer.height * zoom) < 78 && (
+                <div
+                  onPointerDown={(e) => startHandleInteraction(e, 'drag', singleSelectedLayer)}
+                  className="absolute pointer-events-auto flex items-center justify-center cursor-move touch-none"
+                  style={{
+                    width: 48 / zoom,
+                    height: 48 / zoom,
+                    left: '50%',
+                    bottom: -46 / zoom,
+                    transform: 'translateX(-50%)',
+                  }}
+                  title="Drag small element"
+                  aria-label="Drag selected element"
+                >
+                  <div
+                    className="rounded-full bg-white border-2 border-blue-600 shadow-md flex items-center justify-center text-blue-600"
+                    style={{ width: 28 / zoom, height: 28 / zoom }}
+                  >
+                    <Move style={{ width: 14 / zoom, height: 14 / zoom }} />
+                  </div>
+                </div>
+              )}
           </div>
         )}
 
@@ -3929,6 +4457,43 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     </div>
                   );
                 })}
+
+                {selectedLayers.every((l) => !l.locked) &&
+                  Math.min(multiBounds.width * zoom, multiBounds.height * zoom) < 78 && (
+                    <div
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        clearLongPress();
+                        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                        const pt = clientToDoc(e.clientX, e.clientY);
+                        modeRef.current = {
+                          kind: 'drag',
+                          items: selectedLayers.map((l) => ({ id: l.id, origX: l.x, origY: l.y })),
+                          origBounds: multiBounds,
+                          startDocX: pt.x,
+                          startDocY: pt.y,
+                          moved: false,
+                        };
+                      }}
+                      className="absolute pointer-events-auto flex items-center justify-center cursor-move touch-none"
+                      style={{
+                        width: 48 / zoom,
+                        height: 48 / zoom,
+                        left: '50%',
+                        bottom: -46 / zoom,
+                        transform: 'translateX(-50%)',
+                      }}
+                      title="Drag selected elements"
+                      aria-label="Drag selected elements"
+                    >
+                      <div
+                        className="rounded-full bg-white border-2 border-blue-600 shadow-md flex items-center justify-center text-blue-600"
+                        style={{ width: 28 / zoom, height: 28 / zoom }}
+                      >
+                        <Move style={{ width: 14 / zoom, height: 14 / zoom }} />
+                      </div>
+                    </div>
+                  )}
               </div>
             </>
           )}
@@ -4048,13 +4613,22 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const ctx = liquifySession.bufferCanvas.getContext('2d');
-                  if (ctx) {
-                    ctx.clearRect(0, 0, liquifySession.bufferCanvas.width, liquifySession.bufferCanvas.height);
-                    ctx.drawImage(liquifySession.sourceCanvas, 0, 0);
+                  if (liquifySession.bleedMode) {
+                    const ov = strokeOverlayRef.current;
+                    ov?.getContext('2d')?.clearRect(0, 0, ov.width, ov.height);
+                    liquifySessionRef.current = null;
+                    setLiquifySession(null);
                     setRenderTick((t) => t + 1);
+                  } else {
+                    const ctx = liquifySession.bufferCanvas.getContext('2d');
+                    if (ctx) {
+                      ctx.clearRect(0, 0, liquifySession.bufferCanvas.width, liquifySession.bufferCanvas.height);
+                      ctx.drawImage(liquifySession.sourceCanvas, 0, 0);
+                      setRenderTick((t) => t + 1);
+                    }
+                    liquifySessionRef.current = null;
+                    setLiquifySession(null);
                   }
-                  setLiquifySession(null);
                 }}
                 className="min-h-[30px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold"
               >
@@ -4063,12 +4637,38 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  onCommitExpertBuffer?.(
-                    liquifySession.layerId,
-                    false,
-                    liquifySession.bufferCanvas.toDataURL('image/png')
-                  );
-                  setLiquifySession(null);
+                  if (liquifySession.bleedMode) {
+                    const blobCanvas = extractLiquifyChangedBlobCanvas(
+                      liquifySession.sourceCanvas,
+                      liquifySession.bufferCanvas,
+                      liquifySession.field,
+                      pixelSelection ?? null
+                    );
+                    const cropped = cropCanvasToNonTransparentBounds(blobCanvas, 2);
+                    pendingOverlayClearRef.current = true;
+                    liquifySessionRef.current = null;
+                    setLiquifySession(null);
+                    if (cropped) {
+                      onCommitExpertBleedLayer?.({
+                        tool: 'liquify',
+                        x: cropped.x,
+                        y: cropped.y,
+                        width: cropped.width,
+                        height: cropped.height,
+                        dataUrl: cropped.dataUrl,
+                        canvas: cropped.canvas,
+                      });
+                    }
+                    setRenderTick((t) => t + 1);
+                  } else {
+                    onCommitExpertBuffer?.(
+                      liquifySession.layerId,
+                      false,
+                      liquifySession.bufferCanvas.toDataURL('image/png')
+                    );
+                    liquifySessionRef.current = null;
+                    setLiquifySession(null);
+                  }
                 }}
                 className="min-h-[30px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold"
               >

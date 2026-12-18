@@ -1,17 +1,25 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { FileSharer } from '@capgo/capacitor-file-sharer';
+
+export type ExportAction = 'save' | 'share';
+export type AndroidSaveFolder = 'downloads' | 'documents' | 'pictures';
 
 export interface ExportFileParams {
   data: Blob | string;
   filename: string;
   mimeType: string;
   title?: string;
+  action?: ExportAction;
+  androidFolder?: AndroidSaveFolder;
+  androidSubfolder?: string;
 }
 
 export interface ExportFileResult {
-  status: 'shared' | 'cancelled' | 'downloaded' | 'error';
+  status: 'saved' | 'shared' | 'cancelled' | 'downloaded' | 'error';
   message?: string;
+  savedLocation?: string;
 }
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -24,6 +32,17 @@ const MIME_TO_EXT: Record<string, string> = {
   'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
   'application/json': 'json',
+};
+
+const EXT_TO_PICKER_DESC: Record<string, string> = {
+  png: 'PNG Image',
+  jpg: 'JPEG Image',
+  webp: 'WebP Image',
+  svg: 'SVG Vector',
+  pdf: 'PDF Document',
+  pptx: 'PowerPoint Presentation',
+  docx: 'Word Document',
+  json: 'LumaCanvas Project',
 };
 
 function getExpectedExtension(filename: string, mimeType: string): string {
@@ -57,6 +76,15 @@ export function sanitizeExportFilename(filename: string, mimeType: string): stri
     (expectedExt === 'jpg' && currentExt === 'jpeg');
 
   return extMatches ? `${base}.${currentExt}` : `${base}.${expectedExt}`;
+}
+
+function sanitizeSubfolder(subfolder?: string): string {
+  if (!subfolder) return '';
+  return subfolder
+    .split('/')
+    .map((seg) => seg.replace(/[\\:*?"<>|]/g, '_').trim())
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .join('/');
 }
 
 function stripDataUrlPrefix(value: string): string {
@@ -116,14 +144,56 @@ function getFriendlyErrorMessage(err: unknown): string {
   return 'Não foi possível concluir a exportação do arquivo.';
 }
 
+const FOLDER_DISPLAY_LABEL: Record<AndroidSaveFolder, string> = {
+  downloads: 'Downloads',
+  documents: 'Documents',
+  pictures: 'Pictures',
+};
+
+function triggerBlobDownload(blob: Blob, safeName: string): void {
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = safeName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } finally {
+    window.setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+    }, 4000);
+  }
+}
+
+type SaveFilePickerWindow = Window & {
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    types?: Array<{
+      description?: string;
+      accept: Record<string, string[]>;
+    }>;
+  }) => Promise<{
+    createWritable: () => Promise<{
+      write: (data: Blob) => Promise<void>;
+      close: () => Promise<void>;
+    }>;
+  }>;
+};
+
 export async function exportFile({
   data,
   filename,
   mimeType,
   title,
+  action = 'save',
+  androidFolder = 'downloads',
+  androidSubfolder = 'LumaCanvas',
 }: ExportFileParams): Promise<ExportFileResult> {
   try {
     const safeName = sanitizeExportFilename(filename, mimeType);
+    const normalizedMime = mimeType.split(';')[0].trim().toLowerCase() || 'application/octet-stream';
 
     if (Capacitor.isNativePlatform()) {
       const base64Data =
@@ -136,6 +206,55 @@ export async function exportFile({
         };
       }
 
+      if (action === 'save') {
+        const cleanSubfolder = sanitizeSubfolder(androidSubfolder);
+        const targetLabel = `${FOLDER_DISPLAY_LABEL[androidFolder]}${
+          cleanSubfolder ? `/${cleanSubfolder}` : ''
+        }/${safeName}`;
+
+        try {
+          await FileSharer.save({
+            filename: safeName,
+            base64Data,
+            contentType: normalizedMime,
+            title: title || safeName,
+            android: {
+              chooserTitle: 'Salvar arquivo no dispositivo',
+              saveDirectory: androidFolder,
+              ...(cleanSubfolder ? { relativePath: cleanSubfolder } : {}),
+            },
+          });
+          return {
+            status: 'saved',
+            savedLocation: targetLabel,
+          };
+        } catch (saveErr) {
+          if (isShareCancelError(saveErr)) {
+            return { status: 'cancelled' };
+          }
+          // Fallback to Capacitor Filesystem Directory.Documents if MediaStore save is rejected
+          try {
+            const docPath = cleanSubfolder ? `${cleanSubfolder}/${safeName}` : safeName;
+            await Filesystem.writeFile({
+              path: docPath,
+              data: base64Data,
+              directory: Directory.Documents,
+              recursive: true,
+            });
+            return {
+              status: 'saved',
+              savedLocation: `Documents/${docPath}`,
+            };
+          } catch (docErr) {
+            return {
+              status: 'error',
+              message: getFriendlyErrorMessage(docErr ?? saveErr),
+            };
+          }
+        }
+      }
+
+      // action === 'share' (uses Cache + Share sheet so user can also pick Drive / Files / Android System Picker)
       const writeResult = await Filesystem.writeFile({
         path: `exports/${safeName}`,
         data: base64Data,
@@ -154,7 +273,7 @@ export async function exportFile({
       try {
         await Share.share({
           title: title || safeName,
-          dialogTitle: 'Exportar arquivo',
+          dialogTitle: 'Exportar / Salvar em pasta do sistema',
           files: [writeResult.uri],
         });
         return { status: 'shared' };
@@ -169,22 +288,69 @@ export async function exportFile({
       }
     }
 
-    const blob = data instanceof Blob ? data : stringToBlob(data, mimeType);
-    const objectUrl = URL.createObjectURL(blob);
-    try {
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = safeName;
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-    } finally {
-      window.setTimeout(() => {
-        URL.revokeObjectURL(objectUrl);
-      }, 4000);
+    // Web platform
+    const blob = data instanceof Blob ? data : stringToBlob(data, normalizedMime);
+
+    if (action === 'share') {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        const file = new File([blob], safeName, { type: normalizedMime });
+        const canShareFiles =
+          typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] });
+        if (canShareFiles) {
+          try {
+            await navigator.share({
+              title: title || safeName,
+              files: [file],
+            });
+            return { status: 'shared' };
+          } catch (shareErr) {
+            if (isShareCancelError(shareErr)) {
+              return { status: 'cancelled' };
+            }
+            return {
+              status: 'error',
+              message: getFriendlyErrorMessage(shareErr),
+            };
+          }
+        }
+      }
+      // Browser cannot natively share files -> fallback to file download
+      triggerBlobDownload(blob, safeName);
+      return { status: 'downloaded' };
     }
 
+    // Web Save to Files: try File System Access API folder picker when available, else <a download>
+    const pickerWin = typeof window !== 'undefined' ? (window as SaveFilePickerWindow) : null;
+    if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function') {
+      const ext = getExpectedExtension(safeName, normalizedMime);
+      try {
+        const handle = await pickerWin.showSaveFilePicker({
+          suggestedName: safeName,
+          types: [
+            {
+              description: EXT_TO_PICKER_DESC[ext] || 'Exported File',
+              accept: {
+                [normalizedMime]: [`.${ext}`],
+              },
+            },
+          ],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return {
+          status: 'saved',
+          savedLocation: safeName,
+        };
+      } catch (pickerErr) {
+        if (isShareCancelError(pickerErr)) {
+          return { status: 'cancelled' };
+        }
+        // If blocked inside an iframe or restricted browser context, fall through to <a download>
+      }
+    }
+
+    triggerBlobDownload(blob, safeName);
     return { status: 'downloaded' };
   } catch (err) {
     if (isShareCancelError(err)) {
@@ -196,3 +362,4 @@ export async function exportFile({
     };
   }
 }
+

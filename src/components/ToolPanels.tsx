@@ -58,6 +58,7 @@ import {
   loadExtendedOfflineAssets,
 } from '../data/vectors';
 import { BUILTIN_BRUSH_CONFIGS, renderBrushStroke } from '../engine/canvasRenderer';
+import { CLIPART_ANIMATION_OPTIONS } from '../engine/clipartAnim';
 import { FRAME_PRESETS, FramePresetDefinition } from '../engine/framesData';
 import {
   PROCEDURAL_TEXTURE_STYLES,
@@ -78,6 +79,8 @@ import {
   BrushKind,
   BrushTipShape,
   ChartKind,
+  ClipartAnimationKind,
+  ClipartAnimationSpec,
   CustomBrushConfig,
   CustomBrushPreset,
   CustomFontRecord,
@@ -720,7 +723,7 @@ export const TextPanel: React.FC<TextPanelProps> = ({
 /* ---------------- ASSETS PANEL ---------------- */
 interface AssetsPanelProps {
   onAddShape: (kind: ShapeKind) => void;
-  onAddSvg: (svgMarkup: string, title: string) => void;
+  onAddSvg: (svgMarkup: string, title: string, clipartAnim?: ClipartAnimationSpec) => void;
   onAddImage: (dataUrl: string, width: number, height: number, title: string) => void;
   onUploadFiles: (files: FileList) => void;
   onAddFrame: (preset: FramePresetDefinition) => void;
@@ -765,6 +768,7 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
   const [offlineQuery, setOfflineQuery] = useState('');
   const [offlineCategory, setOfflineCategory] = useState<string>('All');
   const [offlineLimit, setOfflineLimit] = useState(48);
+  const [insertClipartAnim, setInsertClipartAnim] = useState<ClipartAnimationKind>('none');
   const [assetAttribution, setAssetAttribution] = useState<AssetAttributionInfo | null>(null);
 
   useEffect(() => {
@@ -886,7 +890,11 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
     try {
       const payload = await fetchOnlineAssetPayload(item);
       if (payload.kind === 'svg') {
-        onAddSvg(payload.svgMarkup, item.title);
+        onAddSvg(
+          payload.svgMarkup,
+          item.title,
+          insertClipartAnim !== 'none' ? { kind: insertClipartAnim, speed: 1 } : undefined
+        );
       } else {
         onAddImage(payload.dataUrl, payload.width, payload.height, item.title);
       }
@@ -995,10 +1003,11 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
+          title="Upload Image, SVG, or Video"
           className="min-h-[42px] px-2 rounded-xl border border-dashed border-blue-400 bg-blue-50/50 hover:bg-blue-50 text-blue-700 text-[11px] font-semibold flex items-center justify-center gap-1"
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Upload SVG</span>
+          <span className="truncate">Upload Media</span>
         </button>
         <button
           type="button"
@@ -1034,7 +1043,7 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*,.svg"
+        accept="image/*,video/*,.svg"
         multiple
         onChange={(e) => {
           if (e.target.files?.length) onUploadFiles(e.target.files);
@@ -1396,6 +1405,38 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
               ))}
             </div>
 
+            {/* Animated Cliparts motion preset selector */}
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-700 flex items-center gap-1">
+                  <Sparkles className="w-3 h-3 text-blue-600" />
+                  Animated Cliparts
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  {insertClipartAnim === 'none'
+                    ? 'Static insert'
+                    : `Plays in Canvas & MP4`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+                {CLIPART_ANIMATION_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setInsertClipartAnim(opt.id)}
+                    title={opt.desc}
+                    className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                      insertClipartAnim === opt.id
+                        ? 'bg-blue-600 text-white shadow-2xs'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:border-blue-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {visibleOfflineAssets.length === 0 ? (
               <p className="text-xs text-slate-500 py-6 text-center">
                 No offline assets matched "{offlineQuery}".
@@ -1411,6 +1452,10 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
                   'Arrows',
                   'Shapes & UI',
                 ].includes(offlineCategory);
+                const activeMotionLabel =
+                  insertClipartAnim !== 'none'
+                    ? CLIPART_ANIMATION_OPTIONS.find((o) => o.id === insertClipartAnim)?.label
+                    : null;
                 return (
                   <>
                     <div
@@ -1427,7 +1472,15 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
                           >
                             <button
                               type="button"
-                              onClick={() => onAddSvg(vec.svgMarkup, vec.title)}
+                              onClick={() =>
+                                onAddSvg(
+                                  vec.svgMarkup,
+                                  vec.title,
+                                  insertClipartAnim !== 'none'
+                                    ? { kind: insertClipartAnim, speed: 1 }
+                                    : undefined
+                                )
+                              }
                               className={`w-full flex flex-col items-center ${
                                 vec.isIllustration && !isIconCategory
                                   ? 'p-2.5 pt-3.5 gap-2'
@@ -1454,6 +1507,11 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
                                 {vec.title}
                               </span>
                             </button>
+                            {activeMotionLabel && (
+                              <span className="absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 rounded-md bg-blue-600/90 text-white text-[8px] font-bold leading-none pointer-events-none">
+                                Motion: {activeMotionLabel}
+                              </span>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {

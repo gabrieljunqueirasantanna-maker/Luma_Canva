@@ -26,7 +26,9 @@ import {
   ShapeLayer,
   SvgAssetLayer,
   TextLayer,
+  VideoLayer,
 } from '../types/studio';
+import { computeClipartAnimTransform } from './clipartAnim';
 import {
   applyAdjustmentLayerToContext,
   drawPerspectiveQuadImage,
@@ -35,8 +37,14 @@ import {
 import { computeFrameCellRect } from './framesData';
 import { buildCssFilterString } from './imageProcessing';
 import { svgMarkupToDataUrl } from './svgUtils';
+import {
+  ensureDocumentVideosLoaded,
+  getCachedVideoSource,
+  refreshCachedVideosAfterResume,
+} from './videoCache';
 
 const imageCache = new Map<string, HTMLImageElement>();
+const canvasDataUrlCache = new Map<string, HTMLCanvasElement>();
 const pendingLoads = new Map<string, number>();
 const stickerCache = new Map<string, HTMLCanvasElement>();
 const brushLayerCache = new Map<string, HTMLCanvasElement>();
@@ -44,6 +52,7 @@ const maskCanvasCache = new Map<string, HTMLCanvasElement>();
 const MAX_STICKER_CACHE = 36;
 const MAX_BRUSH_CACHE = 24;
 const MAX_MASK_CACHE = 24;
+const MAX_CANVAS_DATA_CACHE = 24;
 
 function filterCacheKey(f: ImageFilters): string {
   return `${f.brightness}|${f.contrast}|${f.saturation}|${f.hue}|${f.blur}|${f.sepia}|${f.grayscale}|${f.invert}|${f.tintColor}|${f.tintStrength}`;
@@ -63,6 +72,36 @@ export function invalidateCanvasCaches(clearImages = false): void {
       imageCache.delete(key);
     }
   }
+}
+
+export function primeCanvasDataUrlCache(src: string, sourceCanvas: HTMLCanvasElement): void {
+  if (!src || !sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+  const copy = document.createElement('canvas');
+  copy.width = sourceCanvas.width;
+  copy.height = sourceCanvas.height;
+  const cctx = copy.getContext('2d');
+  if (!cctx) return;
+  cctx.drawImage(sourceCanvas, 0, 0);
+  if (canvasDataUrlCache.has(src)) {
+    canvasDataUrlCache.delete(src);
+  } else if (canvasDataUrlCache.size >= MAX_CANVAS_DATA_CACHE) {
+    const oldest = canvasDataUrlCache.keys().next().value;
+    if (oldest) canvasDataUrlCache.delete(oldest);
+  }
+  canvasDataUrlCache.set(src, copy);
+}
+
+export function getCachedCanvasOrImage(src: string, onLoad?: () => void): CanvasImageSource | null {
+  if (!src) return null;
+  const existingImg = imageCache.get(src);
+  if (existingImg && existingImg.complete && existingImg.naturalWidth > 0) {
+    return existingImg;
+  }
+  const cachedCanvas = canvasDataUrlCache.get(src);
+  if (cachedCanvas) {
+    return cachedCanvas;
+  }
+  return getCachedImage(src, onLoad);
 }
 
 export function getCachedImage(src: string, onLoad?: () => void): HTMLImageElement | null {
@@ -93,10 +132,7 @@ export function getCachedImage(src: string, onLoad?: () => void): HTMLImageEleme
   return null;
 }
 
-export async function ensureAllDocumentImagesLoaded(
-  doc: DesignDocument,
-  forceRefresh = false
-): Promise<void> {
+function collectDocumentAssets(doc: DesignDocument): { urls: string[]; fonts: string[] } {
   const urls: string[] = [];
   const fonts: string[] = [];
   const collectPaintTextureUrl = (paint: AnyPaint | null | undefined) => {
@@ -106,6 +142,7 @@ export async function ensureAllDocumentImagesLoaded(
   };
   collectPaintTextureUrl(doc.background);
 
+  const l_outline = (layer: LayerItem) => layer.outline?.color;
   const collectAssets = (layers: LayerItem[]) => {
     for (const layer of layers) {
       if (!layer.visible) continue;
@@ -115,7 +152,9 @@ export async function ensureAllDocumentImagesLoaded(
       }
       if (layer.type === 'image') urls.push(layer.srcDataUrl);
       else if (layer.type === 'raster') urls.push(layer.srcDataUrl);
-      else if (layer.type === 'svg') {
+      else if (layer.type === 'video') {
+        if (layer.posterDataUrl) urls.push(layer.posterDataUrl);
+      } else if (layer.type === 'svg') {
         urls.push(svgMarkupToDataUrl(layer.svgMarkup, true));
         Object.values(layer.paintMap || {}).forEach(collectPaintTextureUrl);
         collectPaintTextureUrl(layer.monochromePaint);
@@ -139,55 +178,101 @@ export async function ensureAllDocumentImagesLoaded(
       } else if (layer.type === 'group') collectAssets(layer.children);
     }
   };
-  const l_outline = (layer: LayerItem) => layer.outline?.color;
   collectAssets(doc.layers);
 
-  const uniqueUrls = Array.from(new Set(urls.filter(Boolean)));
-  const uniqueFonts = Array.from(new Set(fonts.filter(Boolean)));
+  return {
+    urls: Array.from(new Set(urls.filter(Boolean))),
+    fonts: Array.from(new Set(fonts.filter(Boolean))),
+  };
+}
+
+function loadFreshImage(url: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const img = new Image();
+    if (!url.startsWith('data:') && !url.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 8000);
+    img.onload = () => {
+      const finalize = () => {
+        window.clearTimeout(timer);
+        if (img.naturalWidth > 0) {
+          imageCache.set(url, img);
+        }
+        finish();
+      };
+      if (typeof img.decode === 'function') {
+        img.decode().then(finalize).catch(finalize);
+      } else {
+        finalize();
+      }
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      finish();
+    };
+    img.src = url;
+  });
+}
+
+export async function ensureAllDocumentImagesLoaded(
+  doc: DesignDocument,
+  forceRefresh = false
+): Promise<void> {
+  const { urls: uniqueUrls, fonts: uniqueFonts } = collectDocumentAssets(doc);
 
   await Promise.all([
+    ensureDocumentVideosLoaded(doc),
     ...uniqueFonts.map((f) => ensureOpenSourceFontLoaded(f)),
-    ...uniqueUrls.map(
-      (url) =>
-        new Promise<void>((resolve) => {
-          const cached = imageCache.get(url);
-          if (!forceRefresh && cached && cached.complete && cached.naturalWidth > 0) {
-            resolve();
-            return;
-          }
-          const img = new Image();
-          if (!url.startsWith('data:') && !url.startsWith('blob:')) {
-            img.crossOrigin = 'anonymous';
-          }
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            resolve();
-          };
-          const timer = window.setTimeout(finish, 8000);
-          img.onload = () => {
-            const finalize = () => {
-              window.clearTimeout(timer);
-              if (img.naturalWidth > 0) {
-                imageCache.set(url, img);
-              }
-              finish();
-            };
-            if (typeof img.decode === 'function') {
-              img.decode().then(finalize).catch(finalize);
-            } else {
-              finalize();
-            }
-          };
-          img.onerror = () => {
-            window.clearTimeout(timer);
-            finish();
-          };
-          img.src = url;
-        })
-    ),
+    ...uniqueUrls.map((url) => {
+      const cached = imageCache.get(url);
+      if (!forceRefresh && cached && cached.complete && cached.naturalWidth > 0) {
+        return Promise.resolve();
+      }
+      return loadFreshImage(url);
+    }),
   ]);
+}
+
+/**
+ * Seamlessly re-decodes cached bitmaps after mobile/WebView backgrounding WITHOUT
+ * clearing imageCache first (preventing any blank frame or flash). Stale offscreen
+ * sticker/brush/mask caches are refreshed only once every image finishes decoding.
+ */
+export async function softRefreshDocumentImages(doc: DesignDocument): Promise<void> {
+  const { urls: uniqueUrls, fonts: uniqueFonts } = collectDocumentAssets(doc);
+
+  await Promise.all([
+    refreshCachedVideosAfterResume(doc),
+    ...uniqueFonts.map((f) => ensureOpenSourceFontLoaded(f)),
+    ...uniqueUrls.map(async (url) => {
+      const cached = imageCache.get(url);
+      if (cached && cached.complete && cached.naturalWidth > 0) {
+        if (typeof cached.decode === 'function') {
+          try {
+            await cached.decode();
+            return;
+          } catch {
+            // Decoded bitmap backing was evicted while hidden — reload offscreen seamlessly
+          }
+        } else {
+          return;
+        }
+      }
+      await loadFreshImage(url);
+    }),
+  ]);
+
+  pendingLoads.clear();
+  stickerCache.clear();
+  brushLayerCache.clear();
+  maskCanvasCache.clear();
 }
 
 export function applyMaskPath(
@@ -1704,9 +1789,11 @@ function drawChartLayer(ctx: CanvasRenderingContext2D, layer: ChartLayer): void 
 function drawLayerCore(
   ctx: CanvasRenderingContext2D,
   layer: LayerItem,
-  onAsyncImageLoad?: () => void
+  onAsyncImageLoad?: () => void,
+  animTimeMs = 0
 ): void {
-  const customRad = layer.type === 'image' ? layer.cornerRadius : 0;
+  const customRad =
+    layer.type === 'image' || layer.type === 'video' ? layer.cornerRadius : 0;
   const outlineWidth = Math.max(0, layer.outline?.width ?? 0);
   const outlineColor = paintFillFallbackColor(layer.outline?.color, '#FFFFFF');
 
@@ -1837,6 +1924,42 @@ function drawLayerCore(
     return;
   }
 
+  if (layer.type === 'video') {
+    const vLayer = layer as VideoLayer;
+    const videoEl = getCachedVideoSource(vLayer, onAsyncImageLoad);
+    const fallbackPoster =
+      !videoEl && vLayer.posterDataUrl
+        ? getCachedImage(vLayer.posterDataUrl, onAsyncImageLoad)
+        : null;
+
+    ctx.save();
+    applyMaskPath(ctx, vLayer.mask, vLayer.width, vLayer.height, vLayer.cornerRadius);
+    if (vLayer.filters.tintStrength > 0) {
+      drawWithTint(ctx, vLayer.width, vLayer.height, vLayer.filters, (tctx) => {
+        if (videoEl) {
+          tctx.drawImage(videoEl, 0, 0, vLayer.width, vLayer.height);
+        } else if (fallbackPoster) {
+          tctx.drawImage(fallbackPoster, 0, 0, vLayer.width, vLayer.height);
+        } else {
+          tctx.fillStyle = '#0F172A';
+          tctx.fillRect(0, 0, vLayer.width, vLayer.height);
+        }
+      });
+    } else {
+      ctx.filter = buildCssFilterString(vLayer.filters);
+      if (videoEl) {
+        ctx.drawImage(videoEl, 0, 0, vLayer.width, vLayer.height);
+      } else if (fallbackPoster) {
+        ctx.drawImage(fallbackPoster, 0, 0, vLayer.width, vLayer.height);
+      } else {
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, vLayer.width, vLayer.height);
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
   if (layer.type === 'svg') {
     const svgLayer = layer as SvgAssetLayer;
     const url = svgMarkupToDataUrl(svgLayer.svgMarkup, true);
@@ -1906,10 +2029,16 @@ function drawLayerCore(
     const rLayer = layer as RasterLayer;
     const liveBuf = peekLiveBufferCanvas(`raster:${rLayer.id}`);
     const sourceEl: CanvasImageSource | null =
-      liveBuf ?? getCachedImage(rLayer.srcDataUrl, onAsyncImageLoad);
+      liveBuf ?? getCachedCanvasOrImage(rLayer.srcDataUrl, onAsyncImageLoad);
     if (!sourceEl) return;
-    const srcW = liveBuf ? liveBuf.width : (sourceEl as HTMLImageElement).naturalWidth || rLayer.width;
-    const srcH = liveBuf ? liveBuf.height : (sourceEl as HTMLImageElement).naturalHeight || rLayer.height;
+    const srcW =
+      sourceEl instanceof HTMLCanvasElement
+        ? sourceEl.width
+        : (sourceEl as HTMLImageElement).naturalWidth || rLayer.width;
+    const srcH =
+      sourceEl instanceof HTMLCanvasElement
+        ? sourceEl.height
+        : (sourceEl as HTMLImageElement).naturalHeight || rLayer.height;
 
     const drawRasterContent = (targetCtx: CanvasRenderingContext2D) => {
       targetCtx.save();
@@ -1972,7 +2101,7 @@ function drawLayerCore(
     applyMaskPath(ctx, groupLayer.mask, groupLayer.width, groupLayer.height, 0);
     if (groupLayer.opacity >= 0.999 && groupLayer.blendMode === 'source-over') {
       for (const child of groupLayer.children) {
-        drawLayer(ctx, child, onAsyncImageLoad);
+        drawLayer(ctx, child, onAsyncImageLoad, animTimeMs);
       }
     } else {
       const m = ctx.getTransform();
@@ -1986,7 +2115,7 @@ function drawLayerCore(
       if (octx) {
         octx.scale(renderScale, renderScale);
         for (const child of groupLayer.children) {
-          drawLayer(octx, child, onAsyncImageLoad);
+          drawLayer(octx, child, onAsyncImageLoad, animTimeMs);
         }
         ctx.drawImage(off, 0, 0, groupLayer.width, groupLayer.height);
       }
@@ -2014,7 +2143,7 @@ function getLayerMaskSourceCanvas(
     if (cachedMask) return cachedMask;
   }
 
-  const img = liveMask ?? getCachedImage(spec.dataUrl, onAsyncImageLoad);
+  const img = liveMask ?? getCachedCanvasOrImage(spec.dataUrl, onAsyncImageLoad);
   if (!img) return null;
 
   const maskCanvas = document.createElement('canvas');
@@ -2051,23 +2180,32 @@ function getLayerMaskSourceCanvas(
 export function drawLayer(
   ctx: CanvasRenderingContext2D,
   layer: LayerItem,
-  onAsyncImageLoad?: () => void
+  onAsyncImageLoad?: () => void,
+  animTimeMs = 0
 ): void {
   if (!layer.visible || layer.opacity <= 0) return;
   if (layer.type === 'adjustment') return;
 
+  const clipartTf =
+    layer.type === 'svg' && layer.clipartAnim && layer.clipartAnim.kind !== 'none' && animTimeMs > 0
+      ? computeClipartAnimTransform(layer.clipartAnim, animTimeMs, layer.width, layer.height)
+      : null;
+
   ctx.save();
-  ctx.globalAlpha = layer.opacity;
+  ctx.globalAlpha = layer.opacity * (clipartTf ? clipartTf.opacityMul : 1);
   ctx.globalCompositeOperation = layer.blendMode;
 
-  const cx = layer.x + layer.width / 2;
-  const cy = layer.y + layer.height / 2;
+  const cx = layer.x + layer.width / 2 + (clipartTf ? clipartTf.dx : 0);
+  const cy = layer.y + layer.height / 2 + (clipartTf ? clipartTf.dy : 0);
   ctx.translate(cx, cy);
-  if (layer.rotation !== 0) {
-    ctx.rotate((layer.rotation * Math.PI) / 180);
+  const totalRot = layer.rotation + (clipartTf ? clipartTf.rotDeg : 0);
+  if (totalRot !== 0) {
+    ctx.rotate((totalRot * Math.PI) / 180);
   }
-  if (layer.flipX || layer.flipY) {
-    ctx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+  const sx = (layer.flipX ? -1 : 1) * (clipartTf ? clipartTf.scaleX : 1);
+  const sy = (layer.flipY ? -1 : 1) * (clipartTf ? clipartTf.scaleY : 1);
+  if (sx !== 1 || sy !== 1) {
+    ctx.scale(sx, sy);
   }
   ctx.translate(-layer.width / 2, -layer.height / 2);
 
@@ -2087,7 +2225,7 @@ export function drawLayer(
       if (octx) {
         octx.scale(renderScale, renderScale);
         octx.translate(outlinePad, outlinePad);
-        drawLayerCore(octx, layer, onAsyncImageLoad);
+        drawLayerCore(octx, layer, onAsyncImageLoad, animTimeMs);
 
         const actualZoom = Math.hypot(m.a, m.b) || 1;
         targetCtx.shadowColor = layer.dropShadow.color;
@@ -2104,7 +2242,7 @@ export function drawLayer(
         return;
       }
     }
-    drawLayerCore(targetCtx, layer, onAsyncImageLoad);
+    drawLayerCore(targetCtx, layer, onAsyncImageLoad, animTimeMs);
   };
 
   if (hasLayerMask) {
@@ -2277,7 +2415,8 @@ export function renderDocumentToCanvas(
   ctx: CanvasRenderingContext2D,
   doc: DesignDocument,
   onAsyncImageLoad?: () => void,
-  channelVisibility?: ChannelVisibilityState
+  channelVisibility?: ChannelVisibilityState,
+  animTimeMs = 0
 ): void {
   const needsChannelPass = Boolean(
     channelVisibility &&
@@ -2370,7 +2509,7 @@ export function renderDocumentToCanvas(
       continue;
     }
 
-    drawLayer(targetCtx, layer, onAsyncImageLoad);
+    drawLayer(targetCtx, layer, onAsyncImageLoad, animTimeMs);
   }
 
   if (compCanvas) {

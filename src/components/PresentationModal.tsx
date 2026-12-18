@@ -15,6 +15,8 @@ import {
   RotateCcw,
   Timer,
   Wand2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { ensureAllDocumentImagesLoaded, renderDocumentToCanvas } from '../engine/canvasRenderer';
 import {
@@ -120,6 +122,18 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
   const laserCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const nextPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [stageBox, setStageBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [stageZoom, setStageZoom] = useState<number>(1);
+  const [stagePan, setStagePan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const stagePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{
+    dist: number;
+    zoom: number;
+    midX: number;
+    midY: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+  const stagePanStartRef = useRef<{ x: number; y: number; panX: number; panY: number; moved: boolean } | null>(null);
 
   const playbackRef = useRef<{
     slideStartTs: number;
@@ -155,7 +169,7 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
 
   useBackHandler(true, handleExit, 60);
   useBackHandler(showOverview, () => setShowOverview(false), 62);
-  useBackHandler(animateOpen, () => setAnimateOpen(false), 62);
+  useBackHandler(animateOpen, () => setAnimateOpen(false), 64);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -212,6 +226,16 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
     const validIds = new Set(currentPage.layers.map((l) => l.id));
     setSelectedAnimIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [currentPage.id, currentPage.layers]);
+
+  useEffect(() => {
+    if (!animateOpen) {
+      setStageZoom(1);
+      setStagePan({ x: 0, y: 0 });
+      stagePointersRef.current.clear();
+      pinchStartRef.current = null;
+      stagePanStartRef.current = null;
+    }
+  }, [animateOpen, slideIndex]);
 
   const bumpHud = useCallback(() => {
     setHudVisible(true);
@@ -360,7 +384,13 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'BrowserBack') {
         e.preventDefault();
-        handleExit();
+        if (animateOpen) {
+          setAnimateOpen(false);
+        } else if (showOverview) {
+          setShowOverview(false);
+        } else {
+          handleExit();
+        }
       } else if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'Enter' || e.key === 'PageDown') {
         e.preventDefault();
         handleNext();
@@ -375,7 +405,7 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleExit, handleNext, handlePrev, handleReplaySlide]);
+  }, [animateOpen, handleExit, handleNext, handlePrev, handleReplaySlide, showOverview]);
 
   // Main 60fps animation & transition loop
   useEffect(() => {
@@ -600,16 +630,17 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
       onMouseMove={bumpHud}
       onPointerDown={bumpHud}
       onTouchStart={bumpHud}
-      className="fixed inset-0 z-50 bg-[#080B12] text-white flex flex-col overflow-hidden select-none"
+      className="fixed inset-0 z-50 bg-[#080B12] text-white flex flex-col overflow-hidden select-none touch-manipulation"
     >
       {/* Top Floating Bar — Back button always stays visible & tappable */}
       <header
-        className={`h-14 pt-safe px-2.5 sm:px-5 border-b flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 transition-colors duration-200 z-20 ${
+        className={`pt-safe border-b shrink-0 transition-colors duration-200 z-20 ${
           hudShow
             ? 'bg-slate-950/90 backdrop-blur-md border-slate-800/80 pointer-events-auto'
             : 'bg-transparent border-transparent pointer-events-none'
         }`}
       >
+        <div className="h-14 px-2.5 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2">
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -739,6 +770,7 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
         </div>
+        </div>
       </header>
 
       {/* Main Content Area (Fullscreen Stage + Optional Presenter / Animate Panel) */}
@@ -746,11 +778,87 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
         {/* Slide Stage */}
         <div
           ref={stageRef}
+          onWheel={(e) => {
+            if (!animateOpen) return;
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 1.1 : 0.9;
+            setStageZoom((prev) => {
+              const next = Math.max(1, Math.min(4, +(prev * factor).toFixed(2)));
+              if (next <= 1.01) setStagePan({ x: 0, y: 0 });
+              return next;
+            });
+          }}
           onPointerDown={(e) => {
             pointerDownRef.current = { x: e.clientX, y: e.clientY, time: Date.now() };
+            if (animateOpen) {
+              stagePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+              try {
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              } catch {
+                // ignore if synthetic event
+              }
+              if (stagePointersRef.current.size === 2) {
+                const pts = Array.from(stagePointersRef.current.values());
+                const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+                pinchStartRef.current = {
+                  dist,
+                  zoom: stageZoom,
+                  midX: (pts[0].x + pts[1].x) / 2,
+                  midY: (pts[0].y + pts[1].y) / 2,
+                  panX: stagePan.x,
+                  panY: stagePan.y,
+                };
+                stagePanStartRef.current = null;
+              } else if (stagePointersRef.current.size === 1) {
+                pinchStartRef.current = null;
+                stagePanStartRef.current = {
+                  x: e.clientX,
+                  y: e.clientY,
+                  panX: stagePan.x,
+                  panY: stagePan.y,
+                  moved: false,
+                };
+              }
+              return;
+            }
             if (laserEnabled && !animateOpen) pushLaserPoint(e.clientX, e.clientY);
           }}
           onPointerMove={(e) => {
+            if (animateOpen && stagePointersRef.current.has(e.pointerId)) {
+              stagePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+              if (stagePointersRef.current.size === 2 && pinchStartRef.current) {
+                const pts = Array.from(stagePointersRef.current.values());
+                const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+                const nextZoom = Math.max(
+                  1,
+                  Math.min(4, +(pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist)).toFixed(3))
+                );
+                const midX = (pts[0].x + pts[1].x) / 2;
+                const midY = (pts[0].y + pts[1].y) / 2;
+                setStageZoom(nextZoom);
+                if (nextZoom <= 1.01) {
+                  setStagePan({ x: 0, y: 0 });
+                } else {
+                  setStagePan({
+                    x: pinchStartRef.current.panX + (midX - pinchStartRef.current.midX),
+                    y: pinchStartRef.current.panY + (midY - pinchStartRef.current.midY),
+                  });
+                }
+                return;
+              }
+              if (stagePointersRef.current.size === 1 && stagePanStartRef.current && stageZoom > 1.01) {
+                const dx = e.clientX - stagePanStartRef.current.x;
+                const dy = e.clientY - stagePanStartRef.current.y;
+                if (Math.hypot(dx, dy) > 5) {
+                  stagePanStartRef.current.moved = true;
+                }
+                setStagePan({
+                  x: stagePanStartRef.current.panX + dx,
+                  y: stagePanStartRef.current.panY + dy,
+                });
+              }
+              return;
+            }
             if (laserEnabled && !animateOpen && (e.buttons > 0 || e.pointerType === 'mouse')) {
               pushLaserPoint(e.clientX, e.clientY);
             }
@@ -758,6 +866,40 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
           onPointerUp={(e) => {
             const down = pointerDownRef.current;
             pointerDownRef.current = null;
+            if (animateOpen) {
+              const wasPinching = stagePointersRef.current.size >= 2 || pinchStartRef.current !== null;
+              const wasPanMoved = Boolean(stagePanStartRef.current?.moved);
+              stagePointersRef.current.delete(e.pointerId);
+              if (stagePointersRef.current.size < 2) {
+                pinchStartRef.current = null;
+              }
+              if (stagePointersRef.current.size === 0) {
+                stagePanStartRef.current = null;
+              }
+              if (wasPinching || wasPanMoved || !down) return;
+              const dx = e.clientX - down.x;
+              const dy = e.clientY - down.y;
+              if (stageZoom <= 1.01 && Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+                if (dx < 0) handleNext();
+                else handlePrev();
+                return;
+              }
+              if (Math.hypot(dx, dy) < 12) {
+                const hit = hitTestSlideElement(e.clientX, e.clientY);
+                if (hit) {
+                  if (multiSelectMode || e.shiftKey) {
+                    setSelectedAnimIds((prev) =>
+                      prev.includes(hit.id) ? prev.filter((id) => id !== hit.id) : [...prev, hit.id]
+                    );
+                  } else {
+                    setSelectedAnimIds([hit.id]);
+                  }
+                } else if (!multiSelectMode && !e.shiftKey) {
+                  setSelectedAnimIds([]);
+                }
+              }
+              return;
+            }
             if (!down) return;
             const dx = e.clientX - down.x;
             const dy = e.clientY - down.y;
@@ -766,30 +908,23 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
               else handlePrev();
               return;
             }
-            if (animateOpen && Math.hypot(dx, dy) < 12) {
-              const hit = hitTestSlideElement(e.clientX, e.clientY);
-              if (hit) {
-                if (multiSelectMode || e.shiftKey) {
-                  setSelectedAnimIds((prev) =>
-                    prev.includes(hit.id) ? prev.filter((id) => id !== hit.id) : [...prev, hit.id]
-                  );
-                } else {
-                  setSelectedAnimIds([hit.id]);
-                }
-              } else if (!multiSelectMode && !e.shiftKey) {
-                setSelectedAnimIds([]);
-              }
-              return;
-            }
             if (!laserEnabled && Math.hypot(dx, dy) < 12) {
               handleNext();
             }
           }}
-          className={`flex-1 min-h-0 relative flex items-center justify-center ${
-            animateOpen ? 'p-1.5 sm:p-3' : 'p-3 sm:p-6'
+          onPointerCancel={(e) => {
+            stagePointersRef.current.delete(e.pointerId);
+            if (stagePointersRef.current.size < 2) pinchStartRef.current = null;
+            if (stagePointersRef.current.size === 0) stagePanStartRef.current = null;
+            pointerDownRef.current = null;
+          }}
+          className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden ${
+            animateOpen ? 'p-1 sm:p-3 touch-none overscroll-none' : 'p-3 sm:p-6'
           } ${
             animateOpen
-              ? 'cursor-default'
+              ? stageZoom > 1.01
+                ? 'cursor-grab'
+                : 'cursor-default'
               : laserEnabled
               ? 'cursor-crosshair'
               : 'cursor-pointer'
@@ -797,8 +932,14 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
         >
           <div ref={stageInnerRef} className="w-full h-full flex items-center justify-center min-h-0">
             <div
-              className="relative shadow-2xl rounded-lg overflow-hidden bg-slate-900 shrink-0"
-              style={fittedStageStyle}
+              className="relative shadow-2xl rounded-lg overflow-hidden bg-slate-900 shrink-0 will-change-transform"
+              style={{
+                ...fittedStageStyle,
+                transform: animateOpen
+                  ? `translate3d(${stagePan.x}px, ${stagePan.y}px, 0) scale(${stageZoom})`
+                  : undefined,
+                transformOrigin: 'center center',
+              }}
             >
               <canvas ref={canvasRef} className="w-full h-full block object-contain" />
               <canvas
@@ -870,6 +1011,50 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
             )}
             </div>
           </div>
+
+          {animateOpen && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              className="absolute bottom-2 right-2 z-20 flex items-center gap-1 px-1.5 py-1 rounded-xl bg-slate-950/85 border border-slate-700/90 backdrop-blur-sm shadow-lg"
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setStageZoom((z) => {
+                    const next = Math.max(1, +(z - 0.35).toFixed(2));
+                    if (next <= 1.01) setStagePan({ x: 0, y: 0 });
+                    return next;
+                  })
+                }
+                disabled={stageZoom <= 1.01}
+                className="w-7 h-7 rounded-lg hover:bg-slate-800 disabled:opacity-35 flex items-center justify-center text-slate-200"
+                aria-label="Zoom out preview"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStageZoom(1);
+                  setStagePan({ x: 0, y: 0 });
+                }}
+                className="px-1.5 h-7 rounded-lg hover:bg-slate-800 text-[10px] font-mono tabular-nums text-slate-200"
+                title="Reset preview zoom"
+              >
+                {Math.round(stageZoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setStageZoom((z) => Math.min(4, +(z + 0.35).toFixed(2)))}
+                disabled={stageZoom >= 4}
+                className="w-7 h-7 rounded-lg hover:bg-slate-800 disabled:opacity-35 flex items-center justify-center text-slate-200"
+                aria-label="Zoom in preview"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Click Build Indicator Badge */}
           {!animateOpen && clickBuildState.total > 0 && clickBuildState.step < clickBuildState.total && (
@@ -1004,12 +1189,13 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
 
       {/* Bottom Transport Controls (hidden on mobile during Animate Mode to maximize slide viewer) */}
       <footer
-        className={`h-14 pb-safe px-2 sm:px-6 bg-slate-950/90 backdrop-blur-md border-t border-slate-800/80 ${
-          animateOpen ? 'hidden lg:flex' : 'flex'
-        } items-center justify-between gap-1 sm:gap-2 shrink-0 transition-opacity duration-200 z-20 ${
+        className={`pb-safe bg-slate-950/90 backdrop-blur-md border-t border-slate-800/80 ${
+          animateOpen ? 'hidden lg:block' : 'block'
+        } shrink-0 transition-opacity duration-200 z-20 ${
           hudShow ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
+        <div className="h-14 px-2 sm:px-6 flex items-center justify-between gap-1 sm:gap-2">
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
@@ -1107,6 +1293,7 @@ export const PresentationModal: React.FC<PresentationModalProps> = ({
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
+        </div>
         </div>
       </footer>
     </div>
