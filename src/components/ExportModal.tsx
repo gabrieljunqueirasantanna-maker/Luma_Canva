@@ -42,9 +42,10 @@ const FORMATS: Array<{ id: ExportFormat; label: string; desc: string }> = [
 ];
 
 const ANDROID_FOLDERS: Array<{ id: AndroidSaveFolder; label: string; hint: string }> = [
-  { id: 'downloads', label: 'Downloads', hint: 'Easy access in Files' },
-  { id: 'documents', label: 'Documents', hint: 'PDFs, Word & Slides' },
-  { id: 'pictures', label: 'Pictures', hint: 'Gallery & Photos' },
+  { id: 'downloads', label: 'Downloads', hint: 'General files' },
+  { id: 'documents', label: 'Documents', hint: 'PDF, Word, Slides' },
+  { id: 'pictures', label: 'Pictures', hint: 'Images & Gallery' },
+  { id: 'movies', label: 'Movies', hint: 'MP4 Videos' },
 ];
 
 const VIDEO_RES_LIST: VideoResolutionPreset[] = ['480p', '720p', '1080p', '1440p', '2160p'];
@@ -66,8 +67,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
   const [videoStatus, setVideoStatus] = useState<string>('');
 
   const [androidFolder, setAndroidFolder] = useState<AndroidSaveFolder>('downloads');
-  const [androidSubfolder, setAndroidSubfolder] = useState<string>('LumaCanvas');
-  const [savePickerMode, setSavePickerMode] = useState<'folder' | 'system'>('folder');
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
   const [activeAction, setActiveAction] = useState<ExportAction | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -106,7 +105,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
   const activeFolderLabel =
     ANDROID_FOLDERS.find((f) => f.id === androidFolder)?.label ?? 'Downloads';
 
-  const handleExport = async (requestedAction: ExportAction, forceSystemPicker = false) => {
+  const handleExport = async (requestedAction: ExportAction) => {
     if (busy) return;
     setActiveAction(requestedAction);
     setErrorMsg(null);
@@ -130,47 +129,37 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
         },
       });
 
-      const effectiveAction: ExportAction =
-        isNative && requestedAction === 'save' && (forceSystemPicker || savePickerMode === 'system')
-          ? 'share'
-          : requestedAction;
-
       const result = await exportFile({
         data: rendered.blob,
         filename: rendered.filename,
         mimeType: rendered.mimeType,
         title: doc.title || rendered.filename,
-        action: effectiveAction,
+        action: requestedAction,
         androidFolder,
-        androidSubfolder,
       });
 
       if (result.status === 'saved') {
         setFolderPickerOpen(false);
         setSuccessMsg(
           result.savedLocation
-            ? `Salvo em: ${result.savedLocation}`
-            : `Arquivo salvo: ${rendered.filename}`
+            ? `Saved to: ${result.savedLocation}`
+            : `Saved file: ${rendered.filename}`
         );
       } else if (result.status === 'shared') {
         setFolderPickerOpen(false);
-        setSuccessMsg(
-          isNative
-            ? `Arquivo pronto (${rendered.filename}). Escolha "Salvar no dispositivo", Arquivos ou Drive.`
-            : `Compartilhado: ${rendered.filename}`
-        );
+        setSuccessMsg(`Ready to share: ${rendered.filename}`);
       } else if (result.status === 'downloaded') {
-        setSuccessMsg(`Download concluído: ${rendered.filename}`);
+        setSuccessMsg(`Downloaded: ${rendered.filename}`);
       } else if (result.status === 'cancelled') {
         setSuccessMsg(null);
       } else if (result.status === 'error') {
-        setErrorMsg(result.message || 'Não foi possível exportar o arquivo.');
+        setErrorMsg(result.message || 'Could not export the file.');
       }
     } catch (err) {
       setErrorMsg(
         err instanceof Error && err.message
           ? err.message
-          : 'Erro inesperado ao gerar o arquivo de exportação.'
+          : 'Unexpected error while preparing the export file.'
       );
     } finally {
       setActiveAction(null);
@@ -221,7 +210,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
                   setFormat(f.id);
                   if (f.id === 'pdf' || f.id === 'docx' || f.id === 'pptx' || f.id === 'json') {
                     setAndroidFolder('documents');
-                  } else if (f.id === 'mp4' || f.id === 'png' || f.id === 'jpeg' || f.id === 'webp') {
+                  } else if (f.id === 'mp4') {
+                    setAndroidFolder('movies');
+                  } else if (f.id === 'png' || f.id === 'jpeg' || f.id === 'webp') {
+                    setAndroidFolder('pictures');
+                  } else {
                     setAndroidFolder('downloads');
                   }
                   setErrorMsg(null);
@@ -454,7 +447,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
             </div>
           )}
 
-          {/* Android APK Destination Folder Selector */}
+          {/* Android APK File Picker Starting Folder Hint */}
           {isNative && (
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700/80 space-y-2.5">
               <button
@@ -467,34 +460,29 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
                   <FolderOpen className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      Save Destination Folder
+                      File Picker Starting Folder
                     </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
-                      {savePickerMode === 'system'
-                        ? 'System Folder Picker (Android Files)'
-                        : `${activeFolderLabel}${androidSubfolder.trim() ? `/${androidSubfolder.trim()}` : ''}`}
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      Opens Android Files at {activeFolderLabel} to confirm save
                     </div>
                   </div>
                 </div>
                 <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">
-                  {folderPickerOpen ? 'Hide' : 'Choose'}
+                  {folderPickerOpen ? 'Hide' : 'Change'}
                 </span>
               </button>
 
               {folderPickerOpen && (
-                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-                  <div className="grid grid-cols-3 gap-1.5">
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
                     {ANDROID_FOLDERS.map((folder) => {
-                      const active = savePickerMode === 'folder' && androidFolder === folder.id;
+                      const active = androidFolder === folder.id;
                       return (
                         <button
                           key={folder.id}
                           type="button"
                           disabled={busy}
-                          onClick={() => {
-                            setSavePickerMode('folder');
-                            setAndroidFolder(folder.id);
-                          }}
+                          onClick={() => setAndroidFolder(folder.id)}
                           className={`p-2 rounded-lg border text-left transition-colors ${
                             active
                               ? 'border-blue-600 bg-blue-50 dark:bg-blue-600/20 text-slate-900 dark:text-white'
@@ -509,38 +497,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, onClose }) => {
                       );
                     })}
                   </div>
-
-                  {savePickerMode === 'folder' && (
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                        Subfolder (inside {activeFolderLabel})
-                      </label>
-                      <input
-                        type="text"
-                        disabled={busy}
-                        value={androidSubfolder}
-                        onChange={(e) => setAndroidSubfolder(e.target.value)}
-                        placeholder="LumaCanvas"
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-600"
-                      />
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setSavePickerMode('system')}
-                    className={`w-full min-h-[38px] px-3 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors ${
-                      savePickerMode === 'system'
-                        ? 'border-blue-600 bg-blue-50 dark:bg-blue-600/20 text-blue-700 dark:text-blue-200'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200'
-                    }`}
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <FolderOutput className="w-3.5 h-3.5" />
-                      Always open System Folder Picker (Files / Drive)
-                    </span>
-                  </button>
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <FolderOutput className="w-3.5 h-3.5 shrink-0" />
+                    You can choose any folder or Drive location and rename the file before confirming.
+                  </p>
                 </div>
               )}
             </div>

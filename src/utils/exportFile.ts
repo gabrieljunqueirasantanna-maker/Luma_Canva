@@ -2,9 +2,10 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { FileSharer } from '@capgo/capacitor-file-sharer';
+import { DocumentSaver } from 'lumacanvas-document-saver';
 
 export type ExportAction = 'save' | 'share';
-export type AndroidSaveFolder = 'downloads' | 'documents' | 'pictures';
+export type AndroidSaveFolder = 'downloads' | 'documents' | 'pictures' | 'movies';
 
 export interface ExportFileParams {
   data: Blob | string;
@@ -28,6 +29,8 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/jpg': 'jpg',
   'image/webp': 'webp',
   'image/svg+xml': 'svg',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
   'application/pdf': 'pdf',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
@@ -39,11 +42,17 @@ const EXT_TO_PICKER_DESC: Record<string, string> = {
   jpg: 'JPEG Image',
   webp: 'WebP Image',
   svg: 'SVG Vector',
+  mp4: 'MP4 Video',
+  webm: 'WebM Video',
   pdf: 'PDF Document',
   pptx: 'PowerPoint Presentation',
   docx: 'Word Document',
   json: 'LumaCanvas Project',
 };
+
+// Exact multiple of 3 bytes so every intermediate base64 chunk has zero '=' padding
+const BLOB_CHUNK_BYTES = 3 * 256 * 1024; // 768 KB binary -> 1 MB base64
+const BASE64_CHUNK_CHARS = 1024 * 1024; // multiple of 4
 
 function getExpectedExtension(filename: string, mimeType: string): string {
   const normalizedMime = mimeType.split(';')[0].trim().toLowerCase();
@@ -58,16 +67,16 @@ function getExpectedExtension(filename: string, mimeType: string): string {
 }
 
 export function sanitizeExportFilename(filename: string, mimeType: string): string {
-  const cleaned = (filename || 'arquivo')
+  const cleaned = (filename || 'export')
     .replace(/[/\\:*?"<>|]/g, '_')
     .replace(/\s+/g, ' ')
     .trim();
 
   const expectedExt = getExpectedExtension(cleaned, mimeType);
-  const withoutTrailingDots = cleaned.replace(/\.+$/, '') || 'arquivo';
+  const withoutTrailingDots = cleaned.replace(/\.+$/, '') || 'export';
   const dotIdx = withoutTrailingDots.lastIndexOf('.');
   const base =
-    dotIdx > 0 ? withoutTrailingDots.slice(0, dotIdx).trim() || 'arquivo' : withoutTrailingDots;
+    dotIdx > 0 ? withoutTrailingDots.slice(0, dotIdx).trim() || 'export' : withoutTrailingDots;
   const currentExt =
     dotIdx > 0 ? withoutTrailingDots.slice(dotIdx + 1).toLowerCase() : '';
 
@@ -76,6 +85,20 @@ export function sanitizeExportFilename(filename: string, mimeType: string): stri
     (expectedExt === 'jpg' && currentExt === 'jpeg');
 
   return extMatches ? `${base}.${currentExt}` : `${base}.${expectedExt}`;
+}
+
+function makeAsciiCacheFilename(safeName: string, mimeType: string): string {
+  const ext = getExpectedExtension(safeName, mimeType);
+  const dotIdx = safeName.lastIndexOf('.');
+  const rawBase = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
+  const asciiBase =
+    rawBase
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64) || 'export';
+  return `${asciiBase}.${ext}`;
 }
 
 function sanitizeSubfolder(subfolder?: string): string {
@@ -87,15 +110,39 @@ function sanitizeSubfolder(subfolder?: string): string {
     .join('/');
 }
 
+/**
+ * Returns an Android 10+ Scoped Storage compliant MediaStore RELATIVE_PATH
+ * matching FileSharerPlugin's collection selection rules so fallback saves
+ * never throw IllegalArgumentException for invalid primary directories.
+ */
+function buildCompliantMediaStoreRelativePath(
+  mimeType: string,
+  folder: AndroidSaveFolder,
+  subfolder?: string
+): string {
+  let rootDir = 'Download';
+  if (mimeType.startsWith('image/') || folder === 'pictures') {
+    rootDir = 'Pictures';
+  } else if (mimeType.startsWith('video/') || folder === 'movies') {
+    rootDir = 'Movies';
+  } else if (mimeType.startsWith('audio/')) {
+    rootDir = 'Music';
+  } else if (folder === 'documents') {
+    rootDir = 'Documents';
+  }
+  const cleanSub = sanitizeSubfolder(subfolder);
+  return cleanSub ? `${rootDir}/${cleanSub}` : rootDir;
+}
+
 function stripDataUrlPrefix(value: string): string {
   const trimmed = value.trim();
   if (trimmed.startsWith('data:')) {
     const commaIdx = trimmed.indexOf(',');
     if (commaIdx !== -1) {
-      return trimmed.slice(commaIdx + 1);
+      return trimmed.slice(commaIdx + 1).replace(/\s+/g, '');
     }
   }
-  return trimmed;
+  return trimmed.replace(/\s+/g, '');
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -105,11 +152,11 @@ function blobToBase64(blob: Blob): Promise<string> {
       if (typeof reader.result === 'string') {
         resolve(stripDataUrlPrefix(reader.result));
       } else {
-        reject(new Error('Falha ao converter arquivo para base64.'));
+        reject(new Error('Failed to encode file data for export.'));
       }
     };
     reader.onerror = () => {
-      reject(reader.error || new Error('Erro ao ler os dados do arquivo.'));
+      reject(reader.error || new Error('Failed to read export file data.'));
     };
     reader.readAsDataURL(blob);
   });
@@ -125,13 +172,20 @@ function stringToBlob(data: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
-function isShareCancelError(err: unknown): boolean {
+function isCancelError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
-    return typeof err === 'string' && /cancel/i.test(err);
+    return typeof err === 'string' && /cancel|abort|dismiss/i.test(err);
   }
   const maybeErr = err as { message?: unknown; code?: unknown; name?: unknown };
   const text = `${String(maybeErr.message ?? '')} ${String(maybeErr.code ?? '')} ${String(maybeErr.name ?? '')}`;
   return /cancel|canceled|cancelled|abort|dismiss/i.test(text);
+}
+
+function isNoPickerError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const maybeErr = err as { message?: unknown; code?: unknown };
+  const text = `${String(maybeErr.code ?? '')} ${String(maybeErr.message ?? '')}`;
+  return /ERR_NO_DOCUMENT_PICKER|not implemented|unimplemented|plugin.*not available/i.test(text);
 }
 
 function getFriendlyErrorMessage(err: unknown): string {
@@ -141,14 +195,111 @@ function getFriendlyErrorMessage(err: unknown): string {
   if (typeof err === 'string' && err.trim()) {
     return err;
   }
-  return 'Não foi possível concluir a exportação do arquivo.';
+  return 'Could not complete file export.';
 }
 
-const FOLDER_DISPLAY_LABEL: Record<AndroidSaveFolder, string> = {
-  downloads: 'Downloads',
-  documents: 'Documents',
-  pictures: 'Pictures',
-};
+async function deleteCacheFileQuietly(cachePath: string): Promise<void> {
+  try {
+    await Filesystem.deleteFile({ path: cachePath, directory: Directory.Cache });
+  } catch {
+    // Cache is managed automatically by Android
+  }
+}
+
+/**
+ * Streams a Blob or base64 string into Capacitor's private Directory.Cache in
+ * safe chunks so large 4K MP4 / PDF / PPTX exports never exhaust WebView RAM.
+ * Requires zero Android storage permissions.
+ */
+async function writeExportDataToCache(
+  data: Blob | string,
+  cacheFilename: string
+): Promise<{ cachePath: string; uri: string }> {
+  const cachePath = `exports/${cacheFilename}`;
+
+  if (data instanceof Blob) {
+    if (data.size <= 0) {
+      throw new Error('Cannot export an empty file.');
+    }
+
+    if (data.size <= BLOB_CHUNK_BYTES) {
+      const base64 = await blobToBase64(data);
+      const res = await Filesystem.writeFile({
+        path: cachePath,
+        data: base64,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      return { cachePath, uri: res.uri };
+    }
+
+    let firstUri = '';
+    for (let offset = 0; offset < data.size; offset += BLOB_CHUNK_BYTES) {
+      const slice = data.slice(offset, Math.min(data.size, offset + BLOB_CHUNK_BYTES));
+      const chunkBase64 = await blobToBase64(slice);
+      if (offset === 0) {
+        const res = await Filesystem.writeFile({
+          path: cachePath,
+          data: chunkBase64,
+          directory: Directory.Cache,
+          recursive: true,
+        });
+        firstUri = res.uri;
+      } else {
+        await Filesystem.appendFile({
+          path: cachePath,
+          data: chunkBase64,
+          directory: Directory.Cache,
+        });
+      }
+    }
+    if (!firstUri) {
+      const stat = await Filesystem.getUri({ path: cachePath, directory: Directory.Cache });
+      firstUri = stat.uri;
+    }
+    return { cachePath, uri: firstUri };
+  }
+
+  const base64 = stripDataUrlPrefix(data);
+  if (!base64) {
+    throw new Error('Cannot export an empty file.');
+  }
+
+  if (base64.length <= BASE64_CHUNK_CHARS) {
+    const res = await Filesystem.writeFile({
+      path: cachePath,
+      data: base64,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+    return { cachePath, uri: res.uri };
+  }
+
+  let firstUri = '';
+  for (let offset = 0; offset < base64.length; offset += BASE64_CHUNK_CHARS) {
+    const chunk = base64.slice(offset, offset + BASE64_CHUNK_CHARS);
+    if (offset === 0) {
+      const res = await Filesystem.writeFile({
+        path: cachePath,
+        data: chunk,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      firstUri = res.uri;
+    } else {
+      await Filesystem.appendFile({
+        path: cachePath,
+        data: chunk,
+        directory: Directory.Cache,
+      });
+    }
+  }
+  if (!firstUri) {
+    const stat = await Filesystem.getUri({ path: cachePath, directory: Directory.Cache });
+    firstUri = stat.uri;
+  }
+  return { cachePath, uri: firstUri };
+}
 
 function triggerBlobDownload(blob: Blob, safeName: string): void {
   const objectUrl = URL.createObjectURL(blob);
@@ -196,95 +347,123 @@ export async function exportFile({
     const normalizedMime = mimeType.split(';')[0].trim().toLowerCase() || 'application/octet-stream';
 
     if (Capacitor.isNativePlatform()) {
-      const base64Data =
-        data instanceof Blob ? await blobToBase64(data) : stripDataUrlPrefix(data);
-
-      if (!base64Data) {
-        return {
-          status: 'error',
-          message: 'Arquivo vazio para exportação.',
-        };
-      }
+      const cacheFilename = makeAsciiCacheFilename(safeName, normalizedMime);
+      const { cachePath, uri: cacheUri } = await writeExportDataToCache(data, cacheFilename);
 
       if (action === 'save') {
-        const cleanSubfolder = sanitizeSubfolder(androidSubfolder);
-        const targetLabel = `${FOLDER_DISPLAY_LABEL[androidFolder]}${
-          cleanSubfolder ? `/${cleanSubfolder}` : ''
-        }/${safeName}`;
+        // Primary modern Android flow (API 26–36+): open the native SAF Save-As file picker
+        // (ACTION_CREATE_DOCUMENT) so the user picks the folder/filename and confirms the save.
+        if (Capacitor.isPluginAvailable('DocumentSaver')) {
+          try {
+            const result = await DocumentSaver.saveFile({
+              path: cacheUri,
+              filename: safeName,
+              mimeType: normalizedMime,
+              initialFolder: androidFolder,
+            });
+            if (result.cancelled) {
+              return { status: 'cancelled' };
+            }
+            if (result.saved) {
+              return {
+                status: 'saved',
+                savedLocation: result.locationLabel || result.displayName || safeName,
+              };
+            }
+            return { status: 'cancelled' };
+          } catch (pickerErr) {
+            if (isCancelError(pickerErr)) {
+              await deleteCacheFileQuietly(cachePath);
+              return { status: 'cancelled' };
+            }
+            if (!isNoPickerError(pickerErr)) {
+              await deleteCacheFileQuietly(cachePath);
+              return {
+                status: 'error',
+                message: getFriendlyErrorMessage(pickerErr),
+              };
+            }
+            // Only fall through if the device literally has no document picker activity
+          }
+        }
 
+        // Secondary fallback if DocumentSaver is missing (e.g. stripped ROM / older build)
+        const compliantRelPath = buildCompliantMediaStoreRelativePath(
+          normalizedMime,
+          androidFolder,
+          androidSubfolder
+        );
         try {
           await FileSharer.save({
             filename: safeName,
-            base64Data,
+            path: cacheUri,
             contentType: normalizedMime,
             title: title || safeName,
             android: {
-              chooserTitle: 'Salvar arquivo no dispositivo',
+              chooserTitle: 'Save file to device',
               saveDirectory: androidFolder,
-              ...(cleanSubfolder ? { relativePath: cleanSubfolder } : {}),
+              relativePath: compliantRelPath,
             },
           });
+          await deleteCacheFileQuietly(cachePath);
           return {
             status: 'saved',
-            savedLocation: targetLabel,
+            savedLocation: `${compliantRelPath}/${safeName}`,
           };
-        } catch (saveErr) {
-          if (isShareCancelError(saveErr)) {
+        } catch (fallbackErr) {
+          await deleteCacheFileQuietly(cachePath);
+          if (isCancelError(fallbackErr)) {
             return { status: 'cancelled' };
           }
-          // Fallback to Capacitor Filesystem Directory.Documents if MediaStore save is rejected
-          try {
-            const docPath = cleanSubfolder ? `${cleanSubfolder}/${safeName}` : safeName;
-            await Filesystem.writeFile({
-              path: docPath,
-              data: base64Data,
-              directory: Directory.Documents,
-              recursive: true,
-            });
-            return {
-              status: 'saved',
-              savedLocation: `Documents/${docPath}`,
-            };
-          } catch (docErr) {
-            return {
-              status: 'error',
-              message: getFriendlyErrorMessage(docErr ?? saveErr),
-            };
-          }
+          return {
+            status: 'error',
+            message: getFriendlyErrorMessage(fallbackErr),
+          };
         }
       }
 
-      // action === 'share' (uses Cache + Share sheet so user can also pick Drive / Files / Android System Picker)
-      const writeResult = await Filesystem.writeFile({
-        path: `exports/${safeName}`,
-        data: base64Data,
-        directory: Directory.Cache,
-        recursive: true,
-      });
-
-      const canShare = await Share.canShare();
-      if (!canShare.value) {
-        return {
-          status: 'error',
-          message: 'O compartilhamento nativo não está disponível neste dispositivo.',
-        };
-      }
-
+      // action === 'share'
+      // Prefer FileSharer.share() using the cached file URI because it preserves exact MIME types
+      // (including video/mp4, .pptx, .docx, .svg, .webp), display filenames, ClipData, and URI grants.
       try {
-        await Share.share({
+        await FileSharer.share({
+          filename: safeName,
+          path: cacheUri,
+          contentType: normalizedMime,
           title: title || safeName,
-          dialogTitle: 'Exportar / Salvar em pasta do sistema',
-          files: [writeResult.uri],
+          android: {
+            chooserTitle: 'Share or export file',
+          },
         });
         return { status: 'shared' };
-      } catch (shareErr) {
-        if (isShareCancelError(shareErr)) {
+      } catch (fileSharerErr) {
+        if (isCancelError(fileSharerErr)) {
           return { status: 'cancelled' };
         }
-        return {
-          status: 'error',
-          message: getFriendlyErrorMessage(shareErr),
-        };
+        // Fallback to official @capacitor/share plugin
+        try {
+          const canShare = await Share.canShare();
+          if (!canShare.value) {
+            return {
+              status: 'error',
+              message: 'Native sharing is not available on this device.',
+            };
+          }
+          await Share.share({
+            title: title || safeName,
+            dialogTitle: 'Share or export file',
+            files: [cacheUri],
+          });
+          return { status: 'shared' };
+        } catch (shareErr) {
+          if (isCancelError(shareErr)) {
+            return { status: 'cancelled' };
+          }
+          return {
+            status: 'error',
+            message: getFriendlyErrorMessage(shareErr ?? fileSharerErr),
+          };
+        }
       }
     }
 
@@ -304,7 +483,7 @@ export async function exportFile({
             });
             return { status: 'shared' };
           } catch (shareErr) {
-            if (isShareCancelError(shareErr)) {
+            if (isCancelError(shareErr)) {
               return { status: 'cancelled' };
             }
             return {
@@ -319,7 +498,7 @@ export async function exportFile({
       return { status: 'downloaded' };
     }
 
-    // Web Save to Files: try File System Access API folder picker when available, else <a download>
+    // Web Save to Files: open Save As file picker when supported, else trigger browser download
     const pickerWin = typeof window !== 'undefined' ? (window as SaveFilePickerWindow) : null;
     if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function') {
       const ext = getExpectedExtension(safeName, normalizedMime);
@@ -343,17 +522,17 @@ export async function exportFile({
           savedLocation: safeName,
         };
       } catch (pickerErr) {
-        if (isShareCancelError(pickerErr)) {
+        if (isCancelError(pickerErr)) {
           return { status: 'cancelled' };
         }
-        // If blocked inside an iframe or restricted browser context, fall through to <a download>
+        // If blocked inside an iframe or restricted context, fall through to <a download>
       }
     }
 
     triggerBlobDownload(blob, safeName);
     return { status: 'downloaded' };
   } catch (err) {
-    if (isShareCancelError(err)) {
+    if (isCancelError(err)) {
       return { status: 'cancelled' };
     }
     return {
@@ -362,4 +541,3 @@ export async function exportFile({
     };
   }
 }
-
