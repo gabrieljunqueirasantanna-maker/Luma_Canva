@@ -1,11 +1,27 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { FileSharer } from '@capgo/capacitor-file-sharer';
-import { DocumentSaver } from 'lumacanvas-document-saver';
 
 export type ExportAction = 'save' | 'share';
 export type AndroidSaveFolder = 'downloads' | 'documents' | 'pictures' | 'movies';
+
+interface DocumentSaverNative {
+  saveFile(options: {
+    path: string;
+    filename: string;
+    mimeType: string;
+    initialFolder?: AndroidSaveFolder;
+  }): Promise<{
+    saved: boolean;
+    cancelled: boolean;
+    uri?: string;
+    displayName?: string;
+    locationLabel?: string;
+  }>;
+}
+
+const DocumentSaver = registerPlugin<DocumentSaverNative>('DocumentSaver');
 
 export interface ExportFileParams {
   data: Blob | string;
