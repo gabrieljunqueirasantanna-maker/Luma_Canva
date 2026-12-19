@@ -63,6 +63,7 @@ import { HomeScreen } from './components/HomeScreen';
 import { ImageEditorModal } from './components/ImageEditorModal';
 import { CopiedStylePayload, LayerInspector, MultiSelectionInspector } from './components/LayerInspector';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import { ONBOARDING_STORAGE_KEY, OnboardingScreen } from './components/OnboardingScreen';
 import { PresentationModal } from './components/PresentationModal';
 import { ShapeEditorModal } from './components/ShapeEditorModal';
 import { SvgEditorModal } from './components/SvgEditorModal';
@@ -419,6 +420,21 @@ export default function App() {
   >(() => restoredUi?.expertPanel ?? 'none');
   const [expertControlsHidden, setExpertControlsHidden] = useState(false);
   const autoCreatedEmptyRasterIdsRef = useRef<Set<string>>(new Set());
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ONBOARDING_STORAGE_KEY) !== 'true';
+    } catch {
+      return false;
+    }
+  });
+  const handleCompleteOnboarding = useCallback(() => {
+    try {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, 'true');
+    } catch {
+      // ignore storage errors
+    }
+    setShowOnboarding(false);
+  }, []);
   const [editingMaskLayerId, setEditingMaskLayerId] = useState<string | null>(null);
   const [channelVisibility, setChannelVisibility] = useState<ChannelVisibilityState>({
     r: true,
@@ -2355,6 +2371,7 @@ export default function App() {
     },
     30
   );
+  useBackHandler(showOnboarding, handleCompleteOnboarding, 60);
   useBackHandler(
     studioMode === 'expert' && expertControlsHidden,
     () => setExpertControlsHidden(false),
@@ -3389,6 +3406,7 @@ export default function App() {
 
   return (
     <AttributionProvider value={attributionContextValue}>
+      {showOnboarding && <OnboardingScreen onComplete={handleCompleteOnboarding} />}
       {viewScreen === 'home' ? (
         <HomeScreen
           projects={projects}
@@ -3409,6 +3427,7 @@ export default function App() {
             setCustomTemplates((prev) => prev.filter((t) => t.id !== id));
           }}
           onImportProjectJson={handleImportProjectFromHome}
+          onOpenOnboarding={() => setShowOnboarding(true)}
         />
       ) : (
     <div className="h-[100dvh] w-full flex flex-col bg-slate-100 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 overflow-hidden">

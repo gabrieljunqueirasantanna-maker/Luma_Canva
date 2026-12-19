@@ -30,6 +30,7 @@ interface HomeScreenProps {
   onApplyTemplate: (tpl: TemplatePreset) => void;
   onDeleteCustomTemplate: (id: string) => void;
   onImportProjectJson: (doc: DesignDocument) => void;
+  onOpenOnboarding?: () => void;
 }
 
 function formatRelativeTime(timestamp?: number): string {
@@ -76,6 +77,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onApplyTemplate,
   onDeleteCustomTemplate,
   onImportProjectJson,
+  onOpenOnboarding,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [templateCat, setTemplateCat] = useState<string>('All');
@@ -543,6 +545,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </div>
             )}
           </section>
+
+          {onOpenOnboarding && (
+            <footer className="pt-4 border-t border-slate-200/80 flex items-center justify-between gap-4 text-xs text-slate-500">
+              <span>Local · Private · Free · Open source</span>
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="min-h-[40px] px-2 font-semibold text-slate-700 hover:text-blue-600 underline-offset-4 hover:underline whitespace-nowrap shrink-0"
+              >
+                Why LumaCanvas?
+              </button>
+            </footer>
+          )}
         </div>
       </main>
     </div>
