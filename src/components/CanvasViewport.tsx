@@ -192,6 +192,7 @@ interface CanvasViewportProps {
     bufferCanvas: HTMLCanvasElement;
   } | null;
   onCommitExpertBuffer?: (layerId: string, isMask: boolean, dataUrl: string) => void;
+  onAbortEmptyExpertTarget?: (layerId: string) => void;
   onCommitExpertBleedLayer?: (payload: CroppedBleedLayerPayload) => string | null;
   onExpertCreateTextOrShape?: (kind: 'text' | 'shape', docX: number, docY: number) => void;
   onExportCanvasRef?: (canvas: HTMLCanvasElement | null) => void;
@@ -449,6 +450,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onPickExpertColor,
   onEnsureExpertPaintTarget,
   onCommitExpertBuffer,
+  onAbortEmptyExpertTarget,
   onCommitExpertBleedLayer,
   onExpertCreateTextOrShape,
   onExportCanvasRef,
@@ -1419,7 +1421,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           bctx.putImageData(modeRef.current.preStrokeSnapshot, 0, 0);
           setRenderTick((t) => t + 1);
         }
+        if (modeRef.current.targetLayer && !modeRef.current.bleedMode) {
+          onAbortEmptyExpertTarget?.(modeRef.current.targetLayer.id);
+        }
       } else if (modeRef.current.kind === 'expert-gradient') {
+        if (!modeRef.current.bleedMode) {
+          onAbortEmptyExpertTarget?.(modeRef.current.targetLayer.id);
+        }
         setExpertPreviewShape(null);
       }
       setMarqueeBox(null);
@@ -1517,6 +1525,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               fctx.drawImage(target.bufferCanvas, -target.layer.width / 2, -target.layer.height / 2, target.layer.width, target.layer.height);
               sampleCanvas = full;
             }
+            onAbortEmptyExpertTarget?.(target.layer.id);
           }
         }
         if (sampleCanvas) {
@@ -1660,6 +1669,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             target.isMask,
             target.bufferCanvas.toDataURL('image/png')
           );
+        } else if (!target.isMask) {
+          onAbortEmptyExpertTarget?.(target.layer.id);
         }
         return;
       }
@@ -3276,6 +3287,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
     if (mode.kind === 'expert-gradient' && expertBrush) {
       setExpertPreviewShape(null);
+      if (Math.hypot(mode.curDoc.x - mode.startDoc.x, mode.curDoc.y - mode.startDoc.y) < 3) {
+        if (!mode.bleedMode) {
+          onAbortEmptyExpertTarget?.(mode.targetLayer.id);
+        }
+        return;
+      }
       const l0 = docPointToLayerLocal(mode.startDoc.x, mode.startDoc.y, mode.targetLayer);
       const l1 = docPointToLayerLocal(mode.curDoc.x, mode.curDoc.y, mode.targetLayer);
       const gradSampleCanvas = expertBrush.gradientBleedLayers
@@ -3380,6 +3397,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           }
         }
       }
+      const curSess = liquifySessionRef.current;
+      if (curSess && !curSess.bleedMode && !curSess.dirty) {
+        onAbortEmptyExpertTarget?.(curSess.layerId);
+      }
       return;
     }
 
@@ -3412,6 +3433,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           mode.isMask,
           mode.bufferCanvas.toDataURL('image/png')
         );
+      } else if (!mode.bleedMode && mode.targetLayer && !mode.isMask && mode.stepsDrawn === 0) {
+        onAbortEmptyExpertTarget?.(mode.targetLayer.id);
       }
       return;
     }

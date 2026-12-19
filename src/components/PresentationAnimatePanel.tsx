@@ -348,54 +348,62 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
 
   return (
     <aside
-      className={`w-full lg:w-[350px] ${
-        mobileCollapsed ? 'h-auto' : 'h-[60dvh] max-h-[640px]'
+      className={`w-full lg:w-[340px] ${
+        mobileCollapsed ? 'h-auto' : 'h-[43dvh] max-h-[410px]'
       } lg:h-auto lg:max-h-none bg-[#101622] border-t lg:border-t-0 lg:border-l border-slate-800 flex flex-col shrink-0 z-20 text-slate-100 touch-pan-y`}
     >
-      {/* Studio Header */}
-      <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center shrink-0">
+      {/* Compact Single-Row Header */}
+      <div className="px-2.5 py-1.5 border-b border-slate-800 flex items-center justify-between gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <div className="w-6 h-6 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center shrink-0">
             <Wand2 className="w-3.5 h-3.5 text-blue-400" />
           </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-white truncate">
-              Animate Elements
-            </div>
-            <div className="text-[10px] text-slate-400 truncate">
-              {selectedIds.length === 0
-                ? 'Tap slide elements or open List'
-                : selectedIds.length === visualLayers.length && visualLayers.length > 1
-                ? `All ${selectedIds.length} elements selected`
-                : `${selectedIds.length} selected`}
-            </div>
-          </div>
+          <span className="text-xs font-semibold text-white truncate">
+            {selectedIds.length === 0
+              ? 'Animate'
+              : selectedIds.length === visualLayers.length && visualLayers.length > 1
+              ? `All ${selectedIds.length}`
+              : `${selectedIds.length} sel`}
+          </span>
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                patchTargetAnimations(() => ({ ...DEFAULT_LAYER_ANIMATION }), false, true)
+              }
+              className="min-h-[26px] px-1.5 rounded-md border border-slate-800 hover:bg-slate-800 text-[10px] font-medium text-slate-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+              title="Clear animations from selected elements"
+            >
+              <RotateCcw className="w-2.5 h-2.5" />
+              <span className="hidden sm:inline">Reset</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setMobileCollapsed((v) => !v)}
-            className="lg:hidden min-h-[34px] px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+            className="lg:hidden min-h-[30px] px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
             title={mobileCollapsed ? 'Expand animation panel' : 'Shrink panel to enlarge slide'}
             aria-label={mobileCollapsed ? 'Expand animation panel' : 'Shrink panel to enlarge slide'}
           >
             {mobileCollapsed ? (
               <>
                 <ChevronUp className="w-3.5 h-3.5" />
-                <span>Panel</span>
+                <span>Show</span>
               </>
             ) : (
               <>
                 <ChevronDown className="w-3.5 h-3.5" />
-                <span>Canvas</span>
+                <span>Hide</span>
               </>
             )}
           </button>
           <button
             type="button"
             onClick={onReplaySlide}
-            className="min-h-[34px] px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+            className="min-h-[30px] px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
             title="Play slide animation preview"
           >
             <Play className="w-3 h-3 fill-current" />
@@ -404,174 +412,124 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[34px] min-w-[34px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center"
+            className="min-h-[30px] min-w-[30px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center"
             aria-label="Close animation editor"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Multi-Select & Element Selector Bar */}
-      <div className="px-3 py-1 border-b border-slate-800/80 bg-slate-950/40 space-y-1 shrink-0">
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1 overflow-x-auto">
-            <button
-              type="button"
-              onClick={onToggleMultiSelect}
-              aria-pressed={multiSelect}
-              className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                multiSelect
-                  ? 'bg-blue-600/25 border-blue-500 text-blue-200'
-                  : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
-              }`}
-              title="Tap multiple elements on slide to select together (or hold Shift)"
-            >
-              <CheckSquare className="w-3.5 h-3.5" />
-              <span>Multi</span>
-            </button>
-            <button
-              type="button"
-              onClick={onSelectAll}
-              className="min-h-[30px] px-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[11px] font-semibold text-slate-200 whitespace-nowrap shrink-0"
-            >
-              All ({visualLayers.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTab('select');
-                setMobileCollapsed(false);
-              }}
-              aria-pressed={tab === 'select' && !mobileCollapsed}
-              className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                tab === 'select' && !mobileCollapsed
-                  ? 'bg-blue-600/25 border-blue-500 text-blue-200'
-                  : 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800'
-              }`}
-              title="Open element checklist"
-            >
-              <ListChecks className="w-3.5 h-3.5" />
-              <span>List</span>
-            </button>
-            {selectedIds.length > 0 && (
-              <button
-                type="button"
-                onClick={onClearSelection}
-                className="min-h-[30px] px-2 rounded-lg text-[11px] font-medium text-slate-400 hover:text-white whitespace-nowrap shrink-0"
-              >
-                Clear
-              </button>
-            )}
-          </div>
-
-          {selectedIds.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                patchTargetAnimations(() => ({ ...DEFAULT_LAYER_ANIMATION }), false, true)
-              }
-              className="min-h-[30px] px-2 rounded-lg border border-slate-800 hover:bg-slate-800 text-[10px] font-medium text-slate-300 flex items-center gap-1 whitespace-nowrap shrink-0"
-              title="Clear animations from selected elements"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Reset</span>
-            </button>
-          )}
-        </div>
-
-        {/* Interactive Element Chips (hidden when mobileCollapsed to maximize canvas space) */}
-        {visualLayers.length > 0 && (
-          <div
-            className={`${
-              mobileCollapsed ? 'hidden lg:flex' : 'flex'
-            } items-center gap-1.5 overflow-x-auto pb-0.5`}
-          >
-            {visualLayers.map((layer) => {
-              const isSel = selectedIds.includes(layer.id);
-              const sched = scheduleById.get(layer.id);
-              const enterLabel =
-                ELEMENT_ANIMATION_PRESETS.find((e) => e.id === (sched?.anim.enter ?? 'none'))?.label ??
-                'None';
-              return (
-                <button
-                  key={layer.id}
-                  type="button"
-                  onClick={() => handleChipClick(layer.id)}
-                  className={`min-h-[28px] px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                    isSel
-                      ? 'bg-blue-600/25 border-blue-500 text-white'
-                      : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-600'
-                  }`}
-                >
-                  <span className="font-mono text-[10px] text-blue-400 tabular-nums">
-                    #{sched?.rank ?? '·'}
-                  </span>
-                  <span className="truncate max-w-[90px]">{layer.name}</span>
-                  {sched && sched.anim.enter !== 'none' && (
-                    <span className="text-[9px] text-slate-400">
-                      {enterLabel} · {(sched.startOffsetMs / 1000).toFixed(1)}s
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Mode Sub-Tabs */}
-      <div className={`${mobileCollapsed ? 'hidden lg:block' : 'block'} px-3 pt-1.5 pb-1 shrink-0`}>
-        <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800">
+      {/* Mode Sub-Tabs (compact single fixed strip) */}
+      <div className={`${mobileCollapsed ? 'hidden lg:block' : 'block'} px-2.5 py-1 border-b border-slate-800/80 shrink-0`}>
+        <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-slate-900 border border-slate-800">
           <button
             type="button"
             onClick={() => setTab('select')}
-            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[28px] rounded-md text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'select' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            <ListChecks className="w-3.5 h-3.5 shrink-0" />
+            <ListChecks className="w-3 h-3 shrink-0" />
             <span>List</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('effects')}
-            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[28px] rounded-md text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'effects' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <Sparkles className="w-3 h-3 shrink-0" />
             <span>Effects</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('offset')}
-            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[28px] rounded-md text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'offset' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+            <SlidersHorizontal className="w-3 h-3 shrink-0" />
             <span>Offset</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('presets')}
-            className={`min-h-[32px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+            className={`min-h-[28px] rounded-md text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               tab === 'presets' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Wand2 className="w-3.5 h-3.5 shrink-0" />
+            <Wand2 className="w-3 h-3 shrink-0" />
             <span>Presets</span>
           </button>
         </div>
       </div>
 
-      {/* Scrollable Body */}
+      {/* Scrollable Body (selection controls live inline here so fixed chrome stays ultra-compact) */}
       <div
         className={`${
           mobileCollapsed ? 'hidden lg:block' : 'block'
-        } flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain px-3 py-2 space-y-3`}
+        } flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain px-2.5 py-2 space-y-2.5`}
       >
+        {/* Quick Element Selection Row (scrollable, never blocks fixed height) */}
+        {tab !== 'select' && (
+          <div className="space-y-1.5 pb-2 border-b border-slate-800/70">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                onClick={onToggleMultiSelect}
+                aria-pressed={multiSelect}
+                className={`min-h-[26px] px-2 rounded-md border text-[10px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                  multiSelect
+                    ? 'bg-blue-600/25 border-blue-500 text-blue-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                }`}
+                title="Tap multiple elements on slide to select together (or hold Shift)"
+              >
+                <CheckSquare className="w-3 h-3" />
+                <span>Multi</span>
+              </button>
+              <button
+                type="button"
+                onClick={onSelectAll}
+                className="min-h-[26px] px-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[10px] font-semibold text-slate-200 whitespace-nowrap shrink-0"
+              >
+                All ({visualLayers.length})
+              </button>
+              {selectedIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearSelection}
+                  className="min-h-[26px] px-2 rounded-md text-[10px] font-medium text-slate-400 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  Clear
+                </button>
+              )}
+              {visualLayers.map((layer) => {
+                const isSel = selectedIds.includes(layer.id);
+                const sched = scheduleById.get(layer.id);
+                return (
+                  <button
+                    key={layer.id}
+                    type="button"
+                    onClick={() => handleChipClick(layer.id)}
+                    className={`min-h-[26px] px-2 rounded-md border text-[10px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                      isSel
+                        ? 'bg-blue-600/25 border-blue-500 text-white'
+                        : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-600'
+                    }`}
+                  >
+                    <span className="font-mono text-[9px] text-blue-400 tabular-nums">
+                      #{sched?.rank ?? '·'}
+                    </span>
+                    <span className="truncate max-w-[78px]">{layer.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         {tab === 'select' && (
           <>
             {/* Quick Checklist Bulk Actions */}
@@ -742,14 +700,14 @@ export const PresentationAnimatePanel: React.FC<PresentationAnimatePanelProps> =
                     type="button"
                     onClick={() => handlePickEffect(opt.id)}
                     title={opt.summary}
-                    className={`p-2 rounded-xl border text-center transition-colors ${
+                    className={`p-1.5 rounded-xl border text-center transition-colors ${
                       isActive
                         ? 'border-blue-500 bg-blue-600/20 text-white'
                         : 'border-slate-800 bg-slate-900/80 hover:border-slate-600 text-slate-300'
                     }`}
                   >
                     <AnimationMotionGlyph kind={opt.id} active={isActive} />
-                    <div className="text-[11px] font-semibold mt-1 truncate">{opt.label}</div>
+                    <div className="text-[10px] font-semibold mt-0.5 truncate">{opt.label}</div>
                   </button>
                 );
               })}

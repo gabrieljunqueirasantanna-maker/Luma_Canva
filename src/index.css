@@ -271,6 +271,72 @@ html.dark .studio-dot-grid {
   scrollbar-width: none;
 }
 
+/* Material 4 / Expressive tactile button feedback (uses standalone scale so translate/rotate transforms stay intact) */
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    transition-property: scale, background-color, border-color, color, box-shadow, opacity, filter;
+    transition-duration: 160ms;
+    transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  button:not(:disabled):active,
+  [role="button"]:not([aria-disabled="true"]):active {
+    scale: 0.945;
+    filter: brightness(0.94);
+    transition-duration: 75ms;
+  }
+
+  html.dark button:not(:disabled):active,
+  html.dark [role="button"]:not([aria-disabled="true"]):active {
+    filter: brightness(1.16);
+  }
+
+  button:not(:disabled):focus-visible,
+  [role="button"]:not([aria-disabled="true"]):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent-primary) 75%, transparent);
+    outline-offset: 2px;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+    filter: grayscale(0.45);
+  }
+}
+
+.m4-ripple-host {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 99999;
+}
+
+.m4-ripple-dot {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(0);
+  animation: m4-ripple-expand 460ms cubic-bezier(0.2, 0, 0, 1) forwards;
+}
+
+@keyframes m4-ripple-expand {
+  0% {
+    transform: translate(-50%, -50%) scale(0.08);
+    opacity: 0.34;
+  }
+  65% {
+    opacity: 0.18;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -278,5 +344,14 @@ html.dark .studio-dot-grid {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  button:not(:disabled):active,
+  [role="button"]:not([aria-disabled="true"]):active {
+    scale: 1;
+  }
+
+  .m4-ripple-host {
+    display: none;
   }
 }

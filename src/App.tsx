@@ -10,6 +10,7 @@ import {
   Crop,
   Download,
   Eye,
+  EyeOff,
   FlipHorizontal,
   FlipVertical,
   Group,
@@ -416,6 +417,8 @@ export default function App() {
   const [expertPanel, setExpertPanel] = useState<
     'none' | 'tools' | 'brush' | 'color' | 'layers' | 'adjust' | 'rulers'
   >(() => restoredUi?.expertPanel ?? 'none');
+  const [expertControlsHidden, setExpertControlsHidden] = useState(false);
+  const autoCreatedEmptyRasterIdsRef = useRef<Set<string>>(new Set());
   const [editingMaskLayerId, setEditingMaskLayerId] = useState<string | null>(null);
   const [channelVisibility, setChannelVisibility] = useState<ChannelVisibilityState>({
     r: true,
@@ -1643,6 +1646,7 @@ export default function App() {
     setMobileSheet(null);
     setShowExport(false);
     setNudgeOpen(false);
+    setExpertControlsHidden(false);
     setViewScreen('home');
 
     if (!hasOpenedEditorRef.current || !fastThumbPromise) return;
@@ -2352,6 +2356,11 @@ export default function App() {
     30
   );
   useBackHandler(
+    studioMode === 'expert' && expertControlsHidden,
+    () => setExpertControlsHidden(false),
+    35
+  );
+  useBackHandler(
     studioMode === 'expert' && expertPanel !== 'none',
     () => setExpertPanel('none'),
     30
@@ -2370,6 +2379,7 @@ export default function App() {
     () => {
       setStudioMode('design');
       setExpertPanel('none');
+      setExpertControlsHidden(false);
     },
     12
   );
@@ -2849,12 +2859,44 @@ export default function App() {
 
     const count = curDoc.layers.filter((l) => l.type === 'raster').length + 1;
     const fresh = createBlankRasterLayer(curDoc.width, curDoc.height, `Pixel Layer ${count}`);
-    commitDocChange((prev) => ({ ...prev, layers: [...prev.layers, fresh] }));
+    autoCreatedEmptyRasterIdsRef.current.add(fresh.id);
+    commitDocChange((prev) => ({ ...prev, layers: [...prev.layers, fresh] }), false);
     setSelectedLayerIds([fresh.id]);
     const key = `raster:${fresh.id}`;
     const buf = getLiveBufferCanvas(key, fresh.width, fresh.height, fresh.srcDataUrl);
     return { layer: fresh, isMask: false, bufferKey: key, bufferCanvas: buf };
   }, [commitDocChange, convertLayerToRasterSync, editingMaskLayerId, selectedLayerId, selectedLayerIds]);
+
+  const pruneEmptyAutoRasterLayers = useCallback(() => {
+    const ids = autoCreatedEmptyRasterIdsRef.current;
+    if (ids.size === 0) return;
+    const dropSet = new Set(ids);
+    ids.clear();
+    setDoc((prev) => {
+      const filtered = prev.layers.filter((l) => !dropSet.has(l.id));
+      if (filtered.length === prev.layers.length) return prev;
+      return { ...prev, layers: filtered };
+    });
+    setSelectedLayerIds((prev) => prev.filter((id) => !dropSet.has(id)));
+  }, []);
+
+  const handleAbortEmptyExpertTarget = useCallback((layerId: string) => {
+    if (!autoCreatedEmptyRasterIdsRef.current.has(layerId)) return;
+    autoCreatedEmptyRasterIdsRef.current.delete(layerId);
+    setDoc((prev) => {
+      const filtered = prev.layers.filter((l) => l.id !== layerId);
+      if (filtered.length === prev.layers.length) return prev;
+      return { ...prev, layers: filtered };
+    });
+    setSelectedLayerIds((prev) => prev.filter((id) => id !== layerId));
+  }, []);
+
+  useEffect(() => {
+    if (studioMode !== 'expert') {
+      pruneEmptyAutoRasterLayers();
+      setExpertControlsHidden(false);
+    }
+  }, [studioMode, pruneEmptyAutoRasterLayers]);
 
   const handleCommitExpertBuffer = useCallback(
     (layerId: string, isMask: boolean, dataUrl: string) => {
@@ -2873,6 +2915,7 @@ export default function App() {
           true
         );
       } else {
+        autoCreatedEmptyRasterIdsRef.current.delete(layerId);
         const layer = docRef.current.layers.find((l) => l.id === layerId);
         if (layer?.type === 'raster') {
           const key = `raster:${layerId}`;
@@ -3369,7 +3412,24 @@ export default function App() {
         />
       ) : (
     <div className="h-[100dvh] w-full flex flex-col bg-slate-100 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 overflow-hidden">
+      {/* Always-visible-on-top Expert Controls Toggle when all controls are hidden */}
+      {studioMode === 'expert' && expertControlsHidden && (
+        <div className="fixed top-0 right-0 pt-safe pr-2.5 z-[60] pointer-events-none flex items-center h-13">
+          <button
+            type="button"
+            onClick={() => setExpertControlsHidden(false)}
+            className="pointer-events-auto h-9 px-3 rounded-xl bg-[#121826]/90 backdrop-blur-md border border-slate-700/90 text-slate-100 hover:bg-slate-800 shadow-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+            title="Show all Expert controls"
+            aria-label="Show all Expert controls"
+          >
+            <Eye className="w-4 h-4 text-blue-400" />
+            <span>Show UI</span>
+          </button>
+        </div>
+      )}
+
       {/* Compact Sticky Top Studio Header (safe-area aware outer shell encloses inner bar) */}
+      {!(studioMode === 'expert' && expertControlsHidden) && (
       <header className="pt-safe bg-white dark:bg-[#121826] border-b border-slate-200 dark:border-slate-800 shrink-0 z-30">
         <div className="h-13 px-1.5 sm:px-4 flex items-center justify-between gap-1 sm:gap-2">
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
@@ -3389,6 +3449,7 @@ export default function App() {
               onClick={() => {
                 setStudioMode('design');
                 setExpertPanel('none');
+                setExpertControlsHidden(false);
               }}
               className={`px-1.5 sm:px-2.5 h-8 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
                 studioMode === 'design'
@@ -3494,6 +3555,18 @@ export default function App() {
               <span className="hidden sm:inline">Present</span>
             </button>
           )}
+          {studioMode === 'expert' && (
+            <button
+              type="button"
+              onClick={() => setExpertControlsHidden(true)}
+              className="h-9 sm:min-h-[40px] px-2 sm:px-2.5 rounded-xl bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+              title="Hide all Expert controls"
+              aria-label="Hide all Expert controls"
+            >
+              <EyeOff className="w-4 h-4" />
+              <span className="hidden min-[400px]:inline">Hide UI</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowExport(true)}
@@ -3505,6 +3578,7 @@ export default function App() {
         </div>
         </div>
       </header>
+      )}
 
       {/* Main Studio Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
@@ -3608,7 +3682,7 @@ export default function App() {
             onTextDoubleTap={(id) => setTextEditorLayerId(id)}
             onShapeDoubleTap={(id) => setShapeEditorLayerId(id)}
             hasBottomOverlay={
-              studioMode === 'expert' ||
+              (studioMode === 'expert' && !expertControlsHidden) ||
               ((selectedLayers.length > 0 || nudgeOpen) && !mobileSheet && !drawSettings.active)
             }
             studioMode={studioMode}
@@ -3627,6 +3701,7 @@ export default function App() {
             }}
             onEnsureExpertPaintTarget={handleEnsureExpertPaintTarget}
             onCommitExpertBuffer={handleCommitExpertBuffer}
+            onAbortEmptyExpertTarget={handleAbortEmptyExpertTarget}
             onCommitExpertBleedLayer={handleCommitExpertBleedLayer}
             onExpertCreateTextOrShape={(kind, docX, docY) => {
               if (kind === 'text') {
@@ -3648,7 +3723,7 @@ export default function App() {
           />
 
           {/* Expert Mode Left Edge Quick Rail (Size/Opacity + Swatches + Eyedropper + Mask Toggle) */}
-          {studioMode === 'expert' && (
+          {studioMode === 'expert' && !expertControlsHidden && (
             <ExpertEdgeQuickRail
               size={expertBrush.size}
               opacity={expertBrush.opacity}
@@ -3671,7 +3746,7 @@ export default function App() {
           )}
 
           {/* Expert Mode Movable Reference Window */}
-          {studioMode === 'expert' && (
+          {studioMode === 'expert' && !expertControlsHidden && (
             <ExpertReferenceWindow
               doc={doc}
               state={referenceState}
@@ -3686,7 +3761,7 @@ export default function App() {
           )}
 
           {/* Expert Mode Contextual Selection / Quick Mask Action Bar */}
-          {studioMode === 'expert' && (pixelSelection.hasSelection || pixelSelection.quickMask) && (
+          {studioMode === 'expert' && !expertControlsHidden && (pixelSelection.hasSelection || pixelSelection.quickMask) && (
             <div className="absolute bottom-3 md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-[#121826]/95 backdrop-blur-md border border-slate-700/90 rounded-2xl px-2 py-1 shadow-xl max-w-[94vw] overflow-x-auto no-scrollbar">
               <button
                 type="button"
@@ -3765,6 +3840,7 @@ export default function App() {
 
           {/* Expert Mode Perspective Reset Quick Button */}
           {studioMode === 'expert' &&
+            !expertControlsHidden &&
             expertTool === 'perspective' &&
             selectedLayer?.type === 'raster' &&
             selectedLayer.perspectiveOffsets && (
@@ -3783,7 +3859,7 @@ export default function App() {
             )}
 
           {/* Expert Mode Floating Studio Panel */}
-          {studioMode === 'expert' && expertPanel !== 'none' && (
+          {studioMode === 'expert' && !expertControlsHidden && expertPanel !== 'none' && (
             <div className="absolute inset-x-2 bottom-2 md:inset-x-auto md:right-4 md:bottom-3 md:w-[340px] z-40 rounded-3xl bg-[#1A2233]/95 backdrop-blur-xl border border-slate-700/90 shadow-2xl max-h-[64dvh] flex flex-col overflow-hidden">
               <div className="px-4 py-2.5 border-b border-slate-700/80 flex items-center justify-between shrink-0">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-200">
@@ -4028,7 +4104,7 @@ export default function App() {
             !drawSettings.active &&
             !nudgeOpen &&
             (studioMode === 'design' ||
-              (expertTool === 'transform' && !pixelSelection.hasSelection && !pixelSelection.quickMask)) && (
+              (!expertControlsHidden && expertTool === 'transform' && !pixelSelection.hasSelection && !pixelSelection.quickMask)) && (
             <div className="md:hidden absolute bottom-3 left-3 right-3 z-20 flex items-center justify-center pointer-events-none">
               <div className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#1A2233]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 rounded-2xl px-2 py-1.5 shadow-lg overflow-x-auto no-scrollbar max-w-full">
                 {studioMode === 'expert' &&
@@ -4099,7 +4175,7 @@ export default function App() {
             !drawSettings.active &&
             !nudgeOpen &&
             (studioMode === 'design' ||
-              (expertTool === 'transform' && !pixelSelection.hasSelection && !pixelSelection.quickMask)) && (
+              (!expertControlsHidden && expertTool === 'transform' && !pixelSelection.hasSelection && !pixelSelection.quickMask)) && (
             <div className="md:hidden absolute bottom-3 left-3 right-3 z-20 flex items-center justify-center pointer-events-none">
               <div className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#1A2233]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 rounded-2xl px-2 py-1.5 shadow-lg overflow-x-auto no-scrollbar max-w-full">
                 {studioMode === 'expert' &&
@@ -4332,6 +4408,8 @@ export default function App() {
                     onDuplicate={() => handleDuplicateLayer(selectedLayer.id)}
                     onDelete={() => handleDeleteLayer(selectedLayer.id)}
                     onMoveOrder={(dir) => handleMoveLayer(selectedLayer.id, dir)}
+                    canMoveForward={doc.layers.findIndex((l) => l.id === selectedLayer.id) < doc.layers.length - 1}
+                    canMoveBackward={doc.layers.findIndex((l) => l.id === selectedLayer.id) > 0}
                     onOpenCrop={() => {
                       setMobileSheet(null);
                       setCropLayerId(selectedLayer.id);
@@ -4472,6 +4550,8 @@ export default function App() {
                     onDuplicate={() => handleDuplicateLayer(selectedLayer.id)}
                     onDelete={() => handleDeleteLayer(selectedLayer.id)}
                     onMoveOrder={(dir) => handleMoveLayer(selectedLayer.id, dir)}
+                    canMoveForward={doc.layers.findIndex((l) => l.id === selectedLayer.id) < doc.layers.length - 1}
+                    canMoveBackward={doc.layers.findIndex((l) => l.id === selectedLayer.id) > 0}
                     onOpenCrop={() => setCropLayerId(selectedLayer.id)}
                     onOpenCutout={() => setCutoutLayerId(selectedLayer.id)}
                     onOpenImageEditor={() => setImageEditorLayerId(selectedLayer.id)}
@@ -4595,7 +4675,7 @@ export default function App() {
           })}
           </div>
         </nav>
-      ) : (
+      ) : !expertControlsHidden ? (
         /* Expert Mode Compact Bottom Studio Dock */
         <nav
           aria-label="Expert Studio Tools"
@@ -4683,7 +4763,7 @@ export default function App() {
           </button>
           </div>
         </nav>
-      )}
+      ) : null}
 
       {/* Modals & Offline Indicator */}
       {imageEditorLayer && (

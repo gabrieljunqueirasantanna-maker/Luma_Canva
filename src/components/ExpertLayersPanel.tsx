@@ -770,22 +770,33 @@ export const ExpertLayersPanel: React.FC<ExpertLayersPanelProps> = ({
                             Rasterize
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => onMoveLayer(layer.id, 'up')}
-                          className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-700/70"
-                          aria-label="Move layer up"
-                        >
-                          <ArrowUp className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onMoveLayer(layer.id, 'down')}
-                          className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-700/70"
-                          aria-label="Move layer down"
-                        >
-                          <ArrowDown className="w-3.5 h-3.5" />
-                        </button>
+                        {(() => {
+                          const stackIdx = layers.findIndex((item) => item.id === layer.id);
+                          const atTop = stackIdx === -1 || stackIdx >= layers.length - 1;
+                          const atBottom = stackIdx <= 0;
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                disabled={atTop}
+                                onClick={() => onMoveLayer(layer.id, 'up')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-700/70 disabled:opacity-30 disabled:text-slate-500 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+                                aria-label="Move layer up"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={atBottom}
+                                onClick={() => onMoveLayer(layer.id, 'down')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-700/70 disabled:opacity-30 disabled:text-slate-500 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+                                aria-label="Move layer down"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => onDuplicateLayer(layer.id)}

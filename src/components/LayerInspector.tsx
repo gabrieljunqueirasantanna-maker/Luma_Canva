@@ -108,6 +108,8 @@ interface LayerInspectorProps {
   onDuplicate: () => void;
   onDelete: () => void;
   onMoveOrder: (dir: 'up' | 'down') => void;
+  canMoveForward?: boolean;
+  canMoveBackward?: boolean;
   onOpenCrop: () => void;
   onOpenCutout: () => void;
   onOpenImageEditor?: () => void;
@@ -151,6 +153,8 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   onDuplicate,
   onDelete,
   onMoveOrder,
+  canMoveForward = true,
+  canMoveBackward = true,
   onOpenCrop,
   onOpenCutout,
   onOpenImageEditor,
@@ -2434,15 +2438,17 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
+              disabled={!canMoveForward}
               onClick={() => onMoveOrder('up')}
-              className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center justify-center gap-1.5"
+              className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center justify-center gap-1.5 disabled:opacity-35 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-slate-100 disabled:cursor-not-allowed"
             >
               <ArrowUpToLine className="w-3.5 h-3.5" /> Forward
             </button>
             <button
               type="button"
+              disabled={!canMoveBackward}
               onClick={() => onMoveOrder('down')}
-              className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center justify-center gap-1.5"
+              className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center justify-center gap-1.5 disabled:opacity-35 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-slate-100 disabled:cursor-not-allowed"
             >
               <ArrowDownToLine className="w-3.5 h-3.5" /> Backward
             </button>
