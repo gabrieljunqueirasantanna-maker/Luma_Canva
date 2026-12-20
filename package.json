@@ -125,6 +125,7 @@
     "@fontsource/yeseva-one": "^5.3.1",
     "@fontsource/zilla-slab": "^5.3.1",
     "@google/genai": "^2.4.0",
+    "@huggingface/transformers": "^4.3.2",
     "@iconify-json/flat-color-icons": "^1.2.3",
     "@iconify-json/lucide": "^1.2.165",
     "@iconify-json/streamline-freehand-color": "^1.2.2",

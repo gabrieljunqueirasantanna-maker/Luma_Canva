@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { applyMaskPath, getStickerOutlinedCanvas } from '../engine/canvasRenderer';
 import {
+  analyzeAutoEnhanceFilters,
   buildCssFilterString,
   loadImageElement,
   PHOTO_FILTER_PRESETS,
@@ -151,6 +152,7 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
     draft?.backdropMode ?? (doc ? 'canvas' : 'checker')
   );
   const [renderTick, setRenderTick] = useState(0);
+  const [autoEnhanceSummary, setAutoEnhanceSummary] = useState<string | null>(null);
 
   const { backdropCanvas, backdropTick } = useDocumentBackdropCanvas(doc, layer.id, backdropMode);
 
@@ -393,9 +395,29 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
 
   useBackHandler(true, handleConfirm, 52);
 
+  const handleAutoEnhance = () => {
+    const img = imgRef.current;
+    if (!img) return;
+    const maxDim = 256;
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const cw = Math.max(16, Math.round((img.naturalWidth || 256) * scale));
+    const ch = Math.max(16, Math.round((img.naturalHeight || 256) * scale));
+    const off = document.createElement('canvas');
+    off.width = cw;
+    off.height = ch;
+    const ctx = off.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(img, 0, 0, cw, ch);
+    const data = ctx.getImageData(0, 0, cw, ch);
+    const result = analyzeAutoEnhanceFilters(data);
+    setFilters((prev) => ({ ...prev, ...result.patch }));
+    setAutoEnhanceSummary(result.summary);
+  };
+
   // Per-tab scoped reset against initial state when this edit session opened
   const handleResetCurrentTab = () => {
     const init = initialRef.current;
+    setAutoEnhanceSummary(null);
     if (tab === 'filters') {
       setFilters({ ...init.filters });
     } else if (tab === 'adjust') {
@@ -544,12 +566,32 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
 
           {tab === 'filters' && (
             <div className="space-y-3">
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  disabled={!ready}
+                  onClick={handleAutoEnhance}
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-sky-300" />
+                  Auto Enhance (Tone &amp; White Balance)
+                </button>
+                {autoEnhanceSummary && (
+                  <p className="text-[11px] text-slate-500 text-center">
+                    Applied: {autoEnhanceSummary}
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-4 gap-1.5">
                 {PHOTO_FILTER_PRESETS.map((p) => (
                   <button
                     key={p.name}
                     type="button"
-                    onClick={() => setFilters({ ...DEFAULT_FILTERS, ...p.patch })}
+                    onClick={() => {
+                      setAutoEnhanceSummary(null);
+                      setFilters({ ...DEFAULT_FILTERS, ...p.patch });
+                    }}
                     className="py-2.5 px-2 rounded-xl border border-slate-200 bg-white hover:border-blue-600 text-xs font-medium text-slate-800 truncate"
                   >
                     {p.name}

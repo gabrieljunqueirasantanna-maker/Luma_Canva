@@ -7,6 +7,7 @@ import {
   Paintbrush,
   Plus,
   RotateCcw,
+  Scissors,
   Sparkles,
   Trash2,
   Undo2,
@@ -22,8 +23,17 @@ import {
   computeEdgeMap,
   loadImageElement,
   paintMagicBrushDab,
+  refineCutoutEdgesLocally,
   removeBackgroundLocally,
 } from '../engine/imageProcessing';
+import {
+  SuperpixelGraph,
+  buildSuperpixelGraph,
+  decontaminateEdgesRgb,
+  refineSuperpixelMaskToFullAlpha,
+  runQuickSelectSuperpixels,
+  runSmartGrabCutAuto,
+} from '../engine/graphCutEngine';
 import { clearEditorDraft, loadEditorDraft, saveEditorDraft } from '../services/sessionState';
 import { ImageLayer } from '../types/studio';
 import { useBackHandler } from '../utils/backStack';
@@ -36,7 +46,13 @@ interface CutoutModalProps {
   onClose: () => void;
 }
 
-type CutoutTool = 'wand-select' | 'magic-erase' | 'manual-erase' | 'restore-brush';
+type CutoutTool =
+  | 'quick-select'
+  | 'wand-select'
+  | 'magic-erase'
+  | 'manual-erase'
+  | 'restore-brush';
+type QuickBrushMode = 'add' | 'sub';
 type WandCombineMode = 'replace' | 'add' | 'subtract';
 type MagicBrushSampleMode = 'lock' | 'live';
 
@@ -278,13 +294,38 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
   const strokeLastPtRef = useRef<{ x: number; y: number } | null>(null);
   const isDrawingRef = useRef(false);
   const lastStrokeStartRef = useRef<number>(0);
+  const lastStrokeActionRef = useRef<
+    'none' | 'brush' | 'quick' | 'wand' | 'magic-erase' | 'pin-keep' | 'pin-remove'
+  >('none');
   const previewRafRef = useRef<number | null>(null);
   const antsPhaseRef = useRef(0);
+  const autoHasRunRef = useRef<boolean>(false);
+  const autoSliderSnapshotTakenRef = useRef<boolean>(false);
+
+  // Superpixel Graph Cut refs (cached once per photo for instant Quick Select & Smart Auto Cut)
+  const superpixelGraphRef = useRef<SuperpixelGraph | null>(null);
+  const quickHardLabelsRef = useRef<Int8Array | null>(null);
+  const quickSpMaskRef = useRef<Uint8Array | null>(null);
+  const quickLastRunTsRef = useRef<number>(0);
+  const quickDirtyRef = useRef<boolean>(false);
+  const quickPreStrokeRef = useRef<{
+    labels: Int8Array | null;
+    spMask: Uint8Array | null;
+    wandMask: Uint8Array | null;
+    hadSelection: boolean;
+  } | null>(null);
 
   // Magic wand state refs (base mask + latest seed lets tolerance/feather sliders live-update the last tap)
   const wandMaskRef = useRef<Uint8Array | null>(null);
   const wandPreTapMaskRef = useRef<Uint8Array | null>(null);
   const lastWandTapRef = useRef<{ x: number; y: number; mode: WandCombineMode } | null>(null);
+  const wandPreStrokeRef = useRef<{
+    mask: Uint8Array | null;
+    preTapMask: Uint8Array | null;
+    lastTap: { x: number; y: number; mode: WandCombineMode } | null;
+    hadSelection: boolean;
+    tapCount: number;
+  } | null>(null);
 
   // Magic brush locked color during a stroke
   const lockedBrushColorRef = useRef<RGB | null>(null);
@@ -296,6 +337,10 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     feather?: number;
     autoMode?: AutoCutoutMode;
     tool?: CutoutTool;
+    quickBrushSize?: number;
+    quickBrushMode?: QuickBrushMode;
+    quickExpandBias?: number;
+    quickSmoothness?: number;
     brushSize?: number;
     brushSoftness?: number;
     previewZoom?: number;
@@ -320,7 +365,16 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
   const [autoPinMode, setAutoPinMode] = useState<'off' | 'keep' | 'remove'>('off');
   const [keepSeeds, setKeepSeeds] = useState<Array<{ x: number; y: number }>>([]);
   const [removeSeeds, setRemoveSeeds] = useState<Array<{ x: number; y: number }>>([]);
-  const [tool, setTool] = useState<CutoutTool>(draft?.tool ?? 'wand-select');
+  const [tool, setTool] = useState<CutoutTool>(draft?.tool ?? 'quick-select');
+
+  // Quick Select (SLIC + GMM + Dinic Min-Cut Graph Cut) settings
+  const [quickBrushMode, setQuickBrushMode] = useState<QuickBrushMode>(
+    draft?.quickBrushMode ?? 'add'
+  );
+  const [quickBrushSize, setQuickBrushSize] = useState<number>(draft?.quickBrushSize ?? 28);
+  const [quickExpandBias, setQuickExpandBias] = useState<number>(draft?.quickExpandBias ?? 0);
+  const [quickSmoothness, setQuickSmoothness] = useState<number>(draft?.quickSmoothness ?? 14);
+  const [hasQuickSelection, setHasQuickSelection] = useState(false);
 
   // Magic Wand settings (defaults to multi-selection '+ Add' mode before Erase)
   const [wandTolerance, setWandTolerance] = useState<number>(draft?.wandTolerance ?? 28);
@@ -364,6 +418,10 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
         feather,
         autoMode,
         tool,
+        quickBrushSize,
+        quickBrushMode,
+        quickExpandBias,
+        quickSmoothness,
         brushSize,
         brushSoftness,
         previewZoom,
@@ -386,6 +444,10 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     feather,
     autoMode,
     tool,
+    quickBrushSize,
+    quickBrushMode,
+    quickExpandBias,
+    quickSmoothness,
     brushSize,
     brushSoftness,
     previewZoom,
@@ -439,8 +501,111 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     wandMaskRef.current = null;
     wandPreTapMaskRef.current = null;
     lastWandTapRef.current = null;
+    quickHardLabelsRef.current = null;
+    quickSpMaskRef.current = null;
+    quickDirtyRef.current = false;
     setHasWandSelection(false);
+    setHasQuickSelection(false);
     setWandTapCount(0);
+    flushSelectionOverlay();
+  };
+
+  const ensureSuperpixelGraph = (): SuperpixelGraph | null => {
+    if (!originalDataRef.current) return null;
+    if (!superpixelGraphRef.current) {
+      superpixelGraphRef.current = buildSuperpixelGraph(originalDataRef.current, 920, 264);
+    }
+    return superpixelGraphRef.current;
+  };
+
+  const rasterizeSpMaskToPreview = (graph: SuperpixelGraph, spMask: Uint8Array): Uint8Array => {
+    const work = workingDataRef.current ?? originalDataRef.current!;
+    const w = work.width;
+    const h = work.height;
+    const out = new Uint8Array(w * h);
+    const { gw, gh, pixelLabels } = graph;
+    const sx = gw / Math.max(1, w);
+    const sy = gh / Math.max(1, h);
+    for (let y = 0; y < h; y++) {
+      const gy = Math.min(gh - 1, Math.floor(y * sy));
+      const gRow = gy * gw;
+      const oRow = y * w;
+      for (let x = 0; x < w; x++) {
+        const gx = Math.min(gw - 1, Math.floor(x * sx));
+        out[oRow + x] = spMask[pixelLabels[gRow + gx]] ? 255 : 0;
+      }
+    }
+    return out;
+  };
+
+  const stampQuickSelectAt = (pt: { x: number; y: number }, mode: QuickBrushMode): boolean => {
+    const graph = ensureSuperpixelGraph();
+    if (!graph || !originalDataRef.current) return false;
+    if (!quickHardLabelsRef.current || quickHardLabelsRef.current.length !== graph.count) {
+      quickHardLabelsRef.current = new Int8Array(graph.count);
+    }
+    const labels = quickHardLabelsRef.current;
+    const val: 1 | -1 = mode === 'add' ? 1 : -1;
+    const { origWidth, origHeight, gw, gh, pixelLabels } = graph;
+    const cx = (pt.x / Math.max(1, origWidth)) * gw;
+    const cy = (pt.y / Math.max(1, origHeight)) * gh;
+    const rg = Math.max(1.5, (quickBrushSize / Math.max(1, origWidth)) * gw);
+    const rSq = rg * rg;
+    const minX = Math.max(0, Math.floor(cx - rg));
+    const maxX = Math.min(gw - 1, Math.ceil(cx + rg));
+    const minY = Math.max(0, Math.floor(cy - rg));
+    const maxY = Math.min(gh - 1, Math.ceil(cy + rg));
+
+    let changed = false;
+    for (let gy = minY; gy <= maxY; gy++) {
+      const dy = gy - cy;
+      const dySq = dy * dy;
+      const gRow = gy * gw;
+      for (let gx = minX; gx <= maxX; gx++) {
+        const dx = gx - cx;
+        if (dx * dx + dySq > rSq) continue;
+        const sp = pixelLabels[gRow + gx];
+        if (labels[sp] !== val) {
+          labels[sp] = val;
+          changed = true;
+        }
+      }
+    }
+    // Always stamp center pixel so tiny taps still catch a superpixel
+    const gx0 = Math.max(0, Math.min(gw - 1, Math.round(cx)));
+    const gy0 = Math.max(0, Math.min(gh - 1, Math.round(cy)));
+    const centerSp = pixelLabels[gy0 * gw + gx0];
+    if (labels[centerSp] !== val) {
+      labels[centerSp] = val;
+      changed = true;
+    }
+    return changed;
+  };
+
+  const solveQuickSelect = (force = false) => {
+    const graph = ensureSuperpixelGraph();
+    const labels = quickHardLabelsRef.current;
+    if (!graph || !labels) return;
+    const now = performance.now();
+    if (!force && now - quickLastRunTsRef.current < 55) return;
+    quickLastRunTsRef.current = now;
+    quickDirtyRef.current = false;
+
+    const spMask = runQuickSelectSuperpixels(graph, labels, {
+      smoothness: quickSmoothness,
+      expandBias: quickExpandBias,
+    });
+    quickSpMaskRef.current = spMask;
+
+    let anySelected = false;
+    for (let i = 0; i < spMask.length; i++) {
+      if (spMask[i]) {
+        anySelected = true;
+        break;
+      }
+    }
+    wandMaskRef.current = anySelected ? rasterizeSpMaskToPreview(graph, spMask) : null;
+    setHasQuickSelection(anySelected);
     flushSelectionOverlay();
   };
 
@@ -464,6 +629,9 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
         ctx.drawImage(origImg, 0, 0, w, h);
         const orig = ctx.getImageData(0, 0, w, h);
         originalDataRef.current = orig;
+        superpixelGraphRef.current = null;
+        quickHardLabelsRef.current = null;
+        quickSpMaskRef.current = null;
         edgeMapRef.current = computeEdgeMap(orig);
 
         // Preserve prior cutout edits when re-opening; otherwise keep full or run auto pass
@@ -473,7 +641,8 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
           ctx.clearRect(0, 0, w, h);
           ctx.drawImage(curImg, 0, 0, w, h);
           workingDataRef.current = ctx.getImageData(0, 0, w, h);
-        } else if ((draft?.tool ?? 'wand-select') === 'magic-erase') {
+        } else if ((draft?.tool ?? 'quick-select') === 'magic-erase') {
+          autoHasRunRef.current = true;
           workingDataRef.current = removeBackgroundLocally(orig, {
             tolerance: draft?.tolerance ?? 35,
             feather: draft?.feather ?? 5,
@@ -505,14 +674,21 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
 
   // Animate marching ants directly on overlay canvas without triggering React re-renders
   useEffect(() => {
-    if (!hasWandSelection || showOriginal) return;
+    if ((!hasWandSelection && !hasQuickSelection) || showOriginal) return;
     const timer = window.setInterval(() => {
       antsPhaseRef.current = (antsPhaseRef.current + 1) & 7;
       flushSelectionOverlay(antsPhaseRef.current);
     }, 140);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasWandSelection, showOriginal]);
+  }, [hasWandSelection, hasQuickSelection, showOriginal]);
+
+  // Live-update Quick Select graph cut when Expand/Tighten or Edge Snap sliders move
+  useEffect(() => {
+    if (!ready || !hasQuickSelection || !quickHardLabelsRef.current) return;
+    solveQuickSelect(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quickExpandBias, quickSmoothness]);
 
   // Live-update last wand tap when user adjusts wand tolerance / feather / edge protect / contiguous
   useEffect(() => {
@@ -549,25 +725,48 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     nextFeather = feather,
     nextMode: AutoCutoutMode = autoMode,
     nextKeepSeeds = keepSeeds,
-    nextRemoveSeeds = removeSeeds
+    nextRemoveSeeds = removeSeeds,
+    shouldPushUndo = true
   ) => {
     if (!originalDataRef.current) return;
-    pushUndoSnapshot();
+    if (shouldPushUndo) pushUndoSnapshot();
     clearWandSelection();
-    workingDataRef.current = removeBackgroundLocally(originalDataRef.current, {
-      tolerance: nextTol,
-      feather: nextFeather,
-      mode: nextMode,
-      extraSeeds: nextRemoveSeeds,
-      protectedPoints: nextKeepSeeds,
-    });
+    autoHasRunRef.current = true;
+    if (nextMode === 'smart') {
+      const graph = ensureSuperpixelGraph();
+      workingDataRef.current = runSmartGrabCutAuto(originalDataRef.current, graph, {
+        tolerance: nextTol,
+        feather: nextFeather,
+        keepPoints: nextKeepSeeds,
+        removePoints: nextRemoveSeeds,
+      });
+    } else {
+      workingDataRef.current = removeBackgroundLocally(originalDataRef.current, {
+        tolerance: nextTol,
+        feather: nextFeather,
+        mode: nextMode,
+        extraSeeds: nextRemoveSeeds,
+        protectedPoints: nextKeepSeeds,
+      });
+    }
     flushPreview();
   };
+
+  // Live-update Auto cutout smoothly when Tolerance or Edge Feather sliders move after Auto has run
+  useEffect(() => {
+    if (!ready || tool !== 'magic-erase' || !autoHasRunRef.current) return;
+    const timer = window.setTimeout(() => {
+      runAutoPass(tolerance, feather, autoMode, keepSeeds, removeSeeds, false);
+    }, 180);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tolerance, feather]);
 
   const resetToFullPhoto = () => {
     if (!originalDataRef.current) return;
     pushUndoSnapshot();
     clearWandSelection();
+    autoHasRunRef.current = false;
     setKeepSeeds([]);
     setRemoveSeeds([]);
     setAutoPinMode('off');
@@ -576,6 +775,18 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
       new Uint8ClampedArray(orig.data),
       orig.width,
       orig.height
+    );
+    flushPreview();
+  };
+
+  const handleRefineEdges = () => {
+    if (!workingDataRef.current || !originalDataRef.current) return;
+    pushUndoSnapshot();
+    clearWandSelection();
+    workingDataRef.current = refineCutoutEdgesLocally(
+      workingDataRef.current,
+      originalDataRef.current,
+      { radius: Math.max(3, Math.min(10, 3 + Math.round(feather * 0.3))), crispness: 6.8, defringe: true }
     );
     flushPreview();
   };
@@ -603,7 +814,40 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
   };
 
   const handleApplyWandAction = (action: 'erase' | 'keep-only') => {
-    if (!workingDataRef.current || !wandMaskRef.current) return;
+    if (!workingDataRef.current) return;
+    if (hasQuickSelection && quickSpMaskRef.current && superpixelGraphRef.current) {
+      pushUndoSnapshot();
+      const work = workingDataRef.current;
+      const alphaMask = refineSuperpixelMaskToFullAlpha(
+        superpixelGraphRef.current,
+        quickSpMaskRef.current,
+        work,
+        { feather: 1 }
+      );
+      const out = new Uint8ClampedArray(work.data);
+      const total = work.width * work.height;
+      const finalAlpha = new Uint8Array(total);
+      for (let i = 0; i < total; i++) {
+        const i4 = i * 4;
+        if (out[i4 + 3] === 0) continue;
+        const m = alphaMask[i] / 255;
+        const a =
+          action === 'erase'
+            ? Math.round(out[i4 + 3] * (1 - m))
+            : Math.round(out[i4 + 3] * m);
+        out[i4 + 3] = a;
+        finalAlpha[i] = a;
+      }
+      if (action === 'keep-only') {
+        decontaminateEdgesRgb(out, finalAlpha, work.width, work.height, 5);
+      }
+      workingDataRef.current = new ImageData(out, work.width, work.height);
+      clearWandSelection();
+      flushPreview();
+      return;
+    }
+
+    if (!wandMaskRef.current) return;
     pushUndoSnapshot();
     workingDataRef.current = applyCutoutWandMask(
       workingDataRef.current,
@@ -668,6 +912,24 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     const pt = getCanvasPoint(e);
     lastStrokeStartRef.current = Date.now();
 
+    if (tool === 'quick-select') {
+      quickPreStrokeRef.current = {
+        labels: quickHardLabelsRef.current ? new Int8Array(quickHardLabelsRef.current) : null,
+        spMask: quickSpMaskRef.current ? new Uint8Array(quickSpMaskRef.current) : null,
+        wandMask: wandMaskRef.current ? new Uint8Array(wandMaskRef.current) : null,
+        hadSelection: hasQuickSelection,
+      };
+      lastStrokeActionRef.current = 'quick';
+      isDrawingRef.current = true;
+      strokeLastPtRef.current = pt;
+      setBrushCursor(pt);
+      const changed = stampQuickSelectAt(pt, quickBrushMode);
+      if (changed) {
+        solveQuickSelect(true);
+      }
+      return;
+    }
+
     if (tool === 'wand-select') {
       const incomingMask = computeCutoutWandMask(
         workingDataRef.current,
@@ -683,6 +945,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
 
       if (wandAutoErase) {
         pushUndoSnapshot();
+        lastStrokeActionRef.current = 'magic-erase';
         workingDataRef.current = applyCutoutWandMask(
           workingDataRef.current,
           incomingMask,
@@ -692,6 +955,15 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
         flushPreview();
         return;
       }
+
+      wandPreStrokeRef.current = {
+        mask: wandMaskRef.current ? new Uint8Array(wandMaskRef.current) : null,
+        preTapMask: wandPreTapMaskRef.current ? new Uint8Array(wandPreTapMaskRef.current) : null,
+        lastTap: lastWandTapRef.current ? { ...lastWandTapRef.current } : null,
+        hadSelection: hasWandSelection,
+        tapCount: wandTapCount,
+      };
+      lastStrokeActionRef.current = 'wand';
 
       wandPreTapMaskRef.current = wandMaskRef.current
         ? new Uint8Array(wandMaskRef.current)
@@ -722,18 +994,21 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
 
     if (tool === 'magic-erase') {
       if (autoPinMode === 'keep') {
+        lastStrokeActionRef.current = 'pin-keep';
         const nextKeep = [...keepSeeds, pt];
         setKeepSeeds(nextKeep);
         runAutoPass(tolerance, feather, autoMode, nextKeep, removeSeeds);
         return;
       }
       if (autoPinMode === 'remove') {
+        lastStrokeActionRef.current = 'pin-remove';
         const nextRemove = [...removeSeeds, pt];
         setRemoveSeeds(nextRemove);
         runAutoPass(tolerance, feather, autoMode, keepSeeds, nextRemove);
         return;
       }
       pushUndoSnapshot();
+      lastStrokeActionRef.current = 'magic-erase';
       workingDataRef.current = applyMagicEraserAt(
         workingDataRef.current,
         pt.x,
@@ -746,6 +1021,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     }
 
     pushUndoSnapshot();
+    lastStrokeActionRef.current = 'brush';
 
     isDrawingRef.current = true;
     lockedBrushColorRef.current = null;
@@ -757,13 +1033,44 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = getCanvasPoint(e);
-    if ((tool === 'manual-erase' || tool === 'restore-brush') && (isDrawingRef.current || e.pointerType === 'mouse')) {
+    if (
+      (tool === 'quick-select' || tool === 'manual-erase' || tool === 'restore-brush') &&
+      (isDrawingRef.current || e.pointerType === 'mouse')
+    ) {
       setBrushCursor(pt);
     } else if (brushCursor) {
       setBrushCursor(null);
     }
 
     if (!isDrawingRef.current || !workingDataRef.current || !originalDataRef.current) return;
+
+    if (tool === 'quick-select') {
+      const prev = strokeLastPtRef.current ?? pt;
+      const dist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
+      const steps = Math.max(1, Math.ceil(dist / Math.max(4, quickBrushSize * 0.4)));
+      let anyChanged = false;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        if (
+          stampQuickSelectAt(
+            {
+              x: prev.x + (pt.x - prev.x) * t,
+              y: prev.y + (pt.y - prev.y) * t,
+            },
+            quickBrushMode
+          )
+        ) {
+          anyChanged = true;
+        }
+      }
+      strokeLastPtRef.current = pt;
+      if (anyChanged) {
+        quickDirtyRef.current = true;
+        solveQuickSelect(false);
+      }
+      return;
+    }
+
     const prev = strokeLastPtRef.current ?? pt;
     const dist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
     const steps = Math.max(1, Math.ceil(dist / Math.max(2, brushSize * 0.25)));
@@ -784,7 +1091,16 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
     isDrawingRef.current = false;
     strokeLastPtRef.current = null;
     lockedBrushColorRef.current = null;
+    lastStrokeActionRef.current = 'none';
+    quickPreStrokeRef.current = null;
+    wandPreStrokeRef.current = null;
     setBrushCursor(null);
+    if (tool === 'quick-select') {
+      if (wasDrawing && quickDirtyRef.current) {
+        solveQuickSelect(true);
+      }
+      return;
+    }
     if (wasDrawing) {
       flushPreview();
     }
@@ -830,9 +1146,9 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
       <div className="w-full md:max-w-2xl bg-white rounded-t-3xl md:rounded-2xl border border-slate-200 shadow-2xl flex flex-col max-h-[94dvh] overflow-hidden">
         <div className="flex items-center justify-between px-3 sm:px-4 py-2.5 sm:py-3 border-b border-slate-200 gap-1.5">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-slate-900 truncate">Cutout & Magic Eraser</h2>
+            <h2 className="text-sm font-semibold text-slate-900 truncate">Cutout & Quick Select</h2>
             <p className="hidden sm:block text-xs text-slate-500 truncate">
-              Magic Wand tap-to-select, edge-aware Magic Brush, and Auto Cutout
+              Superpixel Quick Select, GrabCut Auto Cut, Magic Wand & RGB edge refinement
             </p>
           </div>
           <div className="flex items-center gap-1 shrink-0">
@@ -887,14 +1203,58 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
           ready={ready}
           loadingLabel="Analyzing edges & pixels..."
           onPinchStart={() => {
+            setShowOriginal(false);
             isDrawingRef.current = false;
             strokeLastPtRef.current = null;
             lockedBrushColorRef.current = null;
             setBrushCursor(null);
-            if (Date.now() - lastStrokeStartRef.current < 260 && undoStackRef.current.length > 0) {
-              lastStrokeStartRef.current = 0;
-              handleUndo();
+
+            const action = lastStrokeActionRef.current;
+            const elapsed = Date.now() - lastStrokeStartRef.current;
+            lastStrokeActionRef.current = 'none';
+            lastStrokeStartRef.current = 0;
+
+            // Only roll back the accidental first-finger touch of THIS pinch gesture.
+            // Never pop a previous completed cut or clear an active selection.
+            if (elapsed < 450 && action !== 'none') {
+              if (action === 'quick' && quickPreStrokeRef.current) {
+                const snap = quickPreStrokeRef.current;
+                quickHardLabelsRef.current = snap.labels;
+                quickSpMaskRef.current = snap.spMask;
+                wandMaskRef.current = snap.wandMask;
+                quickDirtyRef.current = false;
+                setHasQuickSelection(snap.hadSelection);
+                flushSelectionOverlay();
+              } else if (action === 'wand' && wandPreStrokeRef.current) {
+                const snap = wandPreStrokeRef.current;
+                wandMaskRef.current = snap.mask;
+                wandPreTapMaskRef.current = snap.preTapMask;
+                lastWandTapRef.current = snap.lastTap;
+                setHasWandSelection(snap.hadSelection);
+                setWandTapCount(snap.tapCount);
+                flushSelectionOverlay();
+              } else if (
+                (action === 'brush' || action === 'magic-erase' || action === 'pin-keep' || action === 'pin-remove') &&
+                undoStackRef.current.length > 0 &&
+                workingDataRef.current
+              ) {
+                const prev = undoStackRef.current.pop()!;
+                workingDataRef.current = new ImageData(
+                  new Uint8ClampedArray(prev),
+                  workingDataRef.current.width,
+                  workingDataRef.current.height
+                );
+                setUndoCount(undoStackRef.current.length);
+                if (action === 'pin-keep') {
+                  setKeepSeeds((seeds) => seeds.slice(0, -1));
+                } else if (action === 'pin-remove') {
+                  setRemoveSeeds((seeds) => seeds.slice(0, -1));
+                }
+                flushPreview();
+              }
             }
+            quickPreStrokeRef.current = null;
+            wandPreStrokeRef.current = null;
           }}
           onCompareStart={() => setShowOriginal(true)}
           onCompareEnd={() => setShowOriginal(false)}
@@ -920,11 +1280,17 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                   className="absolute inset-0 pointer-events-none"
                 />
                 {brushCursor &&
-                  (tool === 'manual-erase' || tool === 'restore-brush') &&
+                  (tool === 'quick-select' ||
+                    tool === 'manual-erase' ||
+                    tool === 'restore-brush') &&
                   !showOriginal && (
                     <div
                       className={`absolute pointer-events-none rounded-full border-2 shadow-[0_0_0_1px_rgba(15,23,42,0.55)] -translate-x-1/2 -translate-y-1/2 ${
-                        tool === 'manual-erase' && magicBrush
+                        tool === 'quick-select'
+                          ? quickBrushMode === 'add'
+                            ? 'border-blue-500 bg-blue-500/15'
+                            : 'border-rose-500 bg-rose-500/15'
+                          : tool === 'manual-erase' && magicBrush
                           ? 'border-sky-400 bg-sky-400/10'
                           : tool === 'restore-brush'
                           ? 'border-emerald-400 bg-emerald-400/10'
@@ -933,8 +1299,18 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                       style={{
                         left: brushCursor.x * scaleFactor,
                         top: brushCursor.y * scaleFactor,
-                        width: Math.max(8, brushSize * 2 * scaleFactor),
-                        height: Math.max(8, brushSize * 2 * scaleFactor),
+                        width: Math.max(
+                          8,
+                          (tool === 'quick-select' ? quickBrushSize : brushSize) *
+                            2 *
+                            scaleFactor
+                        ),
+                        height: Math.max(
+                          8,
+                          (tool === 'quick-select' ? quickBrushSize : brushSize) *
+                            2 *
+                            scaleFactor
+                        ),
                       }}
                     />
                   )}
@@ -971,12 +1347,20 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
           }}
         </EditorPreviewStage>
 
-        {/* Active Wand Selection Action Strip */}
-        {hasWandSelection && (
+        {/* Active Quick Select / Wand Selection Action Strip */}
+        {(hasWandSelection || hasQuickSelection) && (
           <div className="px-3 py-2 bg-blue-50 border-t border-blue-200/80 flex items-center justify-between gap-2 shrink-0">
             <span className="text-[11px] font-semibold text-blue-900 flex items-center gap-1.5 truncate">
-              <Wand2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              {wandTapCount > 1 ? `Area Selected (${wandTapCount} regions)` : 'Area Selected'}
+              {hasQuickSelection ? (
+                <Scissors className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              ) : (
+                <Wand2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              )}
+              {hasQuickSelection
+                ? 'Subject Selected'
+                : wandTapCount > 1
+                ? `Area Selected (${wandTapCount} regions)`
+                : 'Area Selected'}
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -991,7 +1375,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                 type="button"
                 onClick={() => handleApplyWandAction('keep-only')}
                 className="min-h-[34px] px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 shadow-xs"
-                title="Keep selected region and erase everything else"
+                title="Keep selected region with color-guided edge refinement & halo removal"
               >
                 <Layers className="w-3.5 h-3.5" />
                 Keep Only
@@ -1011,11 +1395,37 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
         {/* Controls */}
         <div className="flex-1 min-h-0 p-3.5 sm:p-4 space-y-3 bg-white border-t border-slate-200 overflow-y-auto">
           {/* Tool Switcher */}
-          <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
+          <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-xl">
             <button
               type="button"
-              onClick={() => setTool('wand-select')}
-              className={`py-2 px-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+              onClick={() => {
+                if (tool !== 'quick-select' && hasWandSelection) clearWandSelection();
+                setTool('quick-select');
+              }}
+              className={`py-2 px-0.5 rounded-lg text-[10px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+                tool === 'quick-select' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5 shrink-0" />
+              <span>Quick</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTool('magic-erase')}
+              className={`py-2 px-0.5 rounded-lg text-[10px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+                tool === 'magic-erase' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Auto</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (tool !== 'wand-select' && hasQuickSelection) clearWandSelection();
+                setTool('wand-select');
+              }}
+              className={`py-2 px-0.5 rounded-lg text-[10px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
                 tool === 'wand-select' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600'
               }`}
             >
@@ -1025,7 +1435,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
             <button
               type="button"
               onClick={() => setTool('manual-erase')}
-              className={`py-2 px-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+              className={`py-2 px-0.5 rounded-lg text-[10px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
                 tool === 'manual-erase' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600'
               }`}
             >
@@ -1034,18 +1444,8 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setTool('magic-erase')}
-              className={`py-2 px-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
-                tool === 'magic-erase' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Auto Cut</span>
-            </button>
-            <button
-              type="button"
               onClick={() => setTool('restore-brush')}
-              className={`py-2 px-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+              className={`py-2 px-0.5 rounded-lg text-[10px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
                 tool === 'restore-brush' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
               }`}
             >
@@ -1053,6 +1453,103 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
               <span>Restore</span>
             </button>
           </div>
+
+          {tool === 'quick-select' && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setQuickBrushMode('add')}
+                    className={`px-3 py-1.5 text-[11px] font-semibold rounded-md flex items-center gap-1 ${
+                      quickBrushMode === 'add'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    <Plus className="w-3 h-3" />
+                    Select
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickBrushMode('sub')}
+                    className={`px-3 py-1.5 text-[11px] font-semibold rounded-md flex items-center gap-1 ${
+                      quickBrushMode === 'sub'
+                        ? 'bg-rose-600 text-white shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    <Minus className="w-3 h-3" />
+                    Remove
+                  </button>
+                </div>
+
+                {hasQuickSelection && (
+                  <button
+                    type="button"
+                    onClick={clearWandSelection}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                  >
+                    Reset Selection
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-600 mb-1">
+                    <span>Brush</span>
+                    <span className="font-mono font-semibold">{quickBrushSize}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={10}
+                    max={80}
+                    value={quickBrushSize}
+                    onChange={(e) => setQuickBrushSize(Number(e.target.value))}
+                    className="w-full accent-blue-600"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-600 mb-1">
+                    <span>Expand</span>
+                    <span className="font-mono font-semibold">
+                      {quickExpandBias > 0 ? `+${quickExpandBias}` : quickExpandBias}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-4}
+                    max={4}
+                    step={0.5}
+                    value={quickExpandBias}
+                    onChange={(e) => setQuickExpandBias(Number(e.target.value))}
+                    className="w-full accent-blue-600"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-600 mb-1">
+                    <span>Edge Snap</span>
+                    <span className="font-mono font-semibold">{quickSmoothness}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={28}
+                    value={quickSmoothness}
+                    onChange={(e) => setQuickSmoothness(Number(e.target.value))}
+                    className="w-full accent-blue-600"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                {quickBrushMode === 'add'
+                  ? 'Drag across your subject—superpixel Graph Cut snaps around edges live. Switch to − Remove to exclude areas, then tap Keep Only.'
+                  : 'Drag over background areas that slipped in to push the cut boundary cleanly back.'}
+              </p>
+            </div>
+          )}
 
           {tool === 'wand-select' && (
             <div className="space-y-2.5">
@@ -1263,7 +1760,7 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <div className="flex justify-between text-xs text-slate-600 mb-1">
-                    <span>{autoMode === 'smart' ? 'Cutoff Tightness' : 'Magic Tolerance'}</span>
+                    <span>Tolerance</span>
                     <span className="font-mono">{tolerance}</span>
                   </div>
                   <input
@@ -1271,6 +1768,18 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                     min={5}
                     max={95}
                     value={tolerance}
+                    onPointerDown={() => {
+                      if (autoHasRunRef.current && !autoSliderSnapshotTakenRef.current) {
+                        autoSliderSnapshotTakenRef.current = true;
+                        pushUndoSnapshot();
+                      }
+                    }}
+                    onPointerUp={() => {
+                      autoSliderSnapshotTakenRef.current = false;
+                    }}
+                    onPointerCancel={() => {
+                      autoSliderSnapshotTakenRef.current = false;
+                    }}
                     onChange={(e) => setTolerance(Number(e.target.value))}
                     className="w-full accent-blue-600"
                   />
@@ -1285,6 +1794,18 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                     min={0}
                     max={24}
                     value={feather}
+                    onPointerDown={() => {
+                      if (autoHasRunRef.current && !autoSliderSnapshotTakenRef.current) {
+                        autoSliderSnapshotTakenRef.current = true;
+                        pushUndoSnapshot();
+                      }
+                    }}
+                    onPointerUp={() => {
+                      autoSliderSnapshotTakenRef.current = false;
+                    }}
+                    onPointerCancel={() => {
+                      autoSliderSnapshotTakenRef.current = false;
+                    }}
                     onChange={(e) => setFeather(Number(e.target.value))}
                     className="w-full accent-blue-600"
                   />
@@ -1481,6 +2002,15 @@ export const CutoutModal: React.FC<CutoutModalProps> = ({
                 className="min-h-[42px] px-3 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!ready || processing}
+                onClick={handleRefineEdges}
+                className="min-h-[42px] px-2.5 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-50 disabled:opacity-40 text-xs font-semibold text-blue-700 flex items-center gap-1"
+                title="Snap matte onto fine hair/edges and remove colored halos"
+              >
+                <Sparkles className="w-3.5 h-3.5" /> Refine Edges
               </button>
               <button
                 type="button"
