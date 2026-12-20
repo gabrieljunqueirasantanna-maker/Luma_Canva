@@ -45,7 +45,7 @@ jobs:
         run: bun run build
 
       - name: Initialize Capacitor
-        run: npx cap init "Gabriel App" "com.gabrieljunqueira.app" --web-dir dist
+        run: npx cap init "LumaCanva" "com.gabrieljunqueira.app" --web-dir dist
 
       - name: Add Android platform
         run: npx cap add android
