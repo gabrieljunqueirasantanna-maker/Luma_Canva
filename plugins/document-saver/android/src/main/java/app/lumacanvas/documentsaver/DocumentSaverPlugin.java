@@ -2,6 +2,7 @@ package app.lumacanvas.documentsaver;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.database.Cursor;
@@ -10,7 +11,9 @@ import android.os.Build;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
 import androidx.activity.result.ActivityResult;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -20,10 +23,13 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URLDecoder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -167,10 +173,308 @@ public class DocumentSaverPlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void pickFiles(PluginCall call) {
+        boolean allowMultiple = call.getBoolean("multiple", true);
+        List<String> mimeTypes = parseMimeTypeArray(call.getArray("mimeTypes"));
+        if (mimeTypes.isEmpty()) {
+            mimeTypes.add("image/*");
+            mimeTypes.add("image/svg+xml");
+            mimeTypes.add("video/*");
+        }
+
+        Intent intent = buildOpenDocumentIntent(mimeTypes, allowMultiple);
+
+        try {
+            startActivityForResult(call, intent, "handlePickFilesResult");
+        } catch (ActivityNotFoundException primaryErr) {
+            // Fallback for OEM ROMs that reject EXTRA_MIME_TYPES arrays or specific types
+            Intent fallbackIntent = buildOpenDocumentIntent(null, allowMultiple);
+            try {
+                startActivityForResult(call, fallbackIntent, "handlePickFilesResult");
+            } catch (ActivityNotFoundException fallbackErr) {
+                call.reject("No system file picker is available on this device.", ERR_NO_PICKER, fallbackErr);
+            }
+        } catch (Exception err) {
+            call.reject("Could not open the system file picker.", ERR_NO_PICKER, err);
+        }
+    }
+
+    @ActivityCallback
+    private void handlePickFilesResult(PluginCall call, ActivityResult result) {
+        if (call == null) {
+            return;
+        }
+
+        Intent data = result != null ? result.getData() : null;
+        if (result == null || result.getResultCode() != Activity.RESULT_OK || data == null) {
+            JSObject cancelled = new JSObject();
+            cancelled.put("cancelled", true);
+            cancelled.put("files", new JSArray());
+            call.resolve(cancelled);
+            return;
+        }
+
+        List<Uri> uris = new ArrayList<>();
+        ClipData clipData = data.getClipData();
+        if (clipData != null && clipData.getItemCount() > 0) {
+            for (int i = 0; i < clipData.getItemCount(); i++) {
+                Uri itemUri = clipData.getItemAt(i).getUri();
+                if (itemUri != null) {
+                    uris.add(itemUri);
+                }
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+
+        if (uris.isEmpty()) {
+            JSObject cancelled = new JSObject();
+            cancelled.put("cancelled", true);
+            cancelled.put("files", new JSArray());
+            call.resolve(cancelled);
+            return;
+        }
+
+        final ContentResolver resolver = getContext().getContentResolver();
+        final File cacheDir = getContext().getCacheDir();
+        final long batchStamp = System.currentTimeMillis();
+
+        ioExecutor.execute(() -> {
+            JSArray filesArray = new JSArray();
+            List<String> failedNames = new ArrayList<>();
+
+            for (int i = 0; i < uris.size(); i++) {
+                Uri sourceUri = uris.get(i);
+                String displayName = queryDisplayName(resolver, sourceUri);
+                String mimeType = resolvePickedMimeType(resolver, sourceUri, displayName);
+                String safeName = buildPickedFilename(displayName, mimeType, i);
+                String cacheName = "lumacanvas-import-" + batchStamp + "-" + i + "-" + safeName;
+                File destFile = new File(cacheDir, cacheName);
+
+                long bytesCopied = 0L;
+                try (
+                    InputStream in = resolver.openInputStream(sourceUri);
+                    OutputStream out = new FileOutputStream(destFile)
+                ) {
+                    if (in == null) {
+                        throw new FileNotFoundException("Could not read selected file.");
+                    }
+                    byte[] buffer = new byte[COPY_BUFFER_SIZE];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                        bytesCopied += read;
+                    }
+                    out.flush();
+                } catch (Exception readErr) {
+                    if (destFile.exists()) {
+                        destFile.delete();
+                    }
+                    failedNames.add(safeName);
+                    continue;
+                }
+
+                if (bytesCopied <= 0L) {
+                    if (destFile.exists()) {
+                        destFile.delete();
+                    }
+                    failedNames.add(safeName);
+                    continue;
+                }
+
+                JSObject item = new JSObject();
+                item.put("name", safeName);
+                item.put("mimeType", mimeType);
+                item.put("size", bytesCopied);
+                item.put("path", destFile.getAbsolutePath());
+                item.put("uri", Uri.fromFile(destFile).toString());
+                filesArray.put(item);
+            }
+
+            if (filesArray.length() == 0) {
+                call.reject(
+                    failedNames.isEmpty()
+                        ? "No readable files were selected."
+                        : "Could not read the selected file(s).",
+                    ERR_WRITE_FAILED
+                );
+                return;
+            }
+
+            JSObject resolved = new JSObject();
+            resolved.put("cancelled", false);
+            resolved.put("files", filesArray);
+            call.resolve(resolved);
+        });
+    }
+
+    @PluginMethod
+    public void deleteTempFiles(PluginCall call) {
+        JSArray paths = call.getArray("paths");
+        if (paths == null || paths.length() == 0) {
+            call.resolve();
+            return;
+        }
+        final File cacheDir = getContext().getCacheDir();
+        ioExecutor.execute(() -> {
+            String canonicalCachePrefix;
+            try {
+                canonicalCachePrefix = cacheDir.getCanonicalPath() + File.separator;
+            } catch (IOException ignored) {
+                return;
+            }
+            for (int i = 0; i < paths.length(); i++) {
+                String raw = trimToNull(paths.optString(i, null));
+                if (raw == null) {
+                    continue;
+                }
+                try {
+                    Uri parsed = parseNormalizedUri(raw);
+                    if (!ContentResolver.SCHEME_FILE.equals(parsed.getScheme())) {
+                        continue;
+                    }
+                    File file = resolveLocalFile(parsed);
+                    if (file == null || !file.exists() || !file.isFile()) {
+                        continue;
+                    }
+                    String canonicalFile = file.getCanonicalPath();
+                    if (
+                        canonicalFile.startsWith(canonicalCachePrefix) &&
+                        file.getName().startsWith("lumacanvas-import-")
+                    ) {
+                        file.delete();
+                    }
+                } catch (Exception ignored) {
+                    // Cache is auto-managed by Android
+                }
+            }
+        });
+        call.resolve();
+    }
+
     @Override
     protected void handleOnDestroy() {
         ioExecutor.shutdownNow();
         super.handleOnDestroy();
+    }
+
+    private Intent buildOpenDocumentIntent(List<String> mimeTypes, boolean allowMultiple) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        if (mimeTypes != null && !mimeTypes.isEmpty()) {
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toArray(new String[0]));
+        }
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return intent;
+    }
+
+    private List<String> parseMimeTypeArray(JSArray arr) {
+        List<String> out = new ArrayList<>();
+        if (arr == null) {
+            return out;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            String raw = trimToNull(arr.optString(i, null));
+            if (raw != null) {
+                out.add(normalizeMimeType(raw));
+            }
+        }
+        return out;
+    }
+
+    private String resolvePickedMimeType(ContentResolver resolver, Uri uri, String displayName) {
+        String resolved = null;
+        try {
+            resolved = trimToNull(resolver.getType(uri));
+        } catch (Exception ignored) {
+            // Some providers throw on getType
+        }
+        if (resolved != null && !DEFAULT_MIME.equalsIgnoreCase(resolved)) {
+            return normalizeMimeType(resolved);
+        }
+        String ext = extractExtension(displayName);
+        if (ext != null) {
+            if ("svg".equals(ext)) {
+                return "image/svg+xml";
+            }
+            if ("webp".equals(ext)) {
+                return "image/webp";
+            }
+            if ("avif".equals(ext)) {
+                return "image/avif";
+            }
+            if ("heic".equals(ext) || "heif".equals(ext)) {
+                return "image/" + ext;
+            }
+            if ("mkv".equals(ext)) {
+                return "video/x-matroska";
+            }
+            if ("mov".equals(ext)) {
+                return "video/quicktime";
+            }
+            String mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mapped != null && !mapped.isEmpty()) {
+                return normalizeMimeType(mapped);
+            }
+        }
+        return DEFAULT_MIME;
+    }
+
+    private String buildPickedFilename(String displayName, String mimeType, int index) {
+        String sanitized = sanitizeFilename(displayName);
+        if (displayName == null || displayName.trim().isEmpty()) {
+            String ext = guessExtensionFromMime(mimeType);
+            return "asset-" + (index + 1) + (ext != null ? "." + ext : "");
+        }
+        if (extractExtension(sanitized) == null) {
+            String ext = guessExtensionFromMime(mimeType);
+            if (ext != null) {
+                return sanitized + "." + ext;
+            }
+        }
+        return sanitized;
+    }
+
+    private String extractExtension(String filename) {
+        String value = trimToNull(filename);
+        if (value == null) {
+            return null;
+        }
+        int dot = value.lastIndexOf('.');
+        if (dot <= 0 || dot >= value.length() - 1) {
+            return null;
+        }
+        return value.substring(dot + 1).toLowerCase(Locale.US);
+    }
+
+    private String guessExtensionFromMime(String mimeType) {
+        String norm = normalizeMimeType(mimeType);
+        if ("image/svg+xml".equals(norm)) {
+            return "svg";
+        }
+        if ("image/jpeg".equals(norm)) {
+            return "jpg";
+        }
+        if ("image/png".equals(norm)) {
+            return "png";
+        }
+        if ("image/webp".equals(norm)) {
+            return "webp";
+        }
+        if ("image/gif".equals(norm)) {
+            return "gif";
+        }
+        if ("video/mp4".equals(norm)) {
+            return "mp4";
+        }
+        if ("video/webm".equals(norm)) {
+            return "webm";
+        }
+        String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(norm);
+        return (ext != null && !ext.isEmpty()) ? ext.toLowerCase(Locale.US) : null;
     }
 
     private Intent buildCreateDocumentIntent(String filename, String mimeType, String initialFolder) {

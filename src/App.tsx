@@ -67,6 +67,7 @@ import { ONBOARDING_STORAGE_KEY, OnboardingScreen } from './components/Onboardin
 import { PresentationModal } from './components/PresentationModal';
 import { ShapeEditorModal } from './components/ShapeEditorModal';
 import { SvgEditorModal } from './components/SvgEditorModal';
+import { TemplateMetaFormValues, TemplateMetaModal } from './components/TemplateMetaModal';
 import { TextEditorModal } from './components/TextEditorModal';
 import {
   AssetsPanel,
@@ -80,7 +81,7 @@ import { AttributionProvider } from './context/AttributionContext';
 import { AssetAttributionInfo } from './data/attributions';
 import { fileToDataUrl, registerFontFace } from './data/fonts';
 import { DEFAULT_PALETTES, extractDocumentPalette } from './data/palettes';
-import { BUILTIN_TEMPLATES, cloneTemplateLayers } from './data/templates';
+import { cloneTemplateLayers } from './data/templates';
 import {
   drawLayer,
   ensureAllDocumentImagesLoaded,
@@ -117,6 +118,7 @@ import {
   groupLayersInList,
   ungroupLayerInList,
 } from './engine/groupUtils';
+import { inferAssetKind } from './utils/pickAssets';
 import {
   applyPageAnimationCombination,
   DEFAULT_PAGE_TRANSITION,
@@ -220,6 +222,30 @@ function createDocFromTemplate(tpl: TemplatePreset): DesignDocument {
   };
 }
 
+function createBlankDoc(width: number, height: number, title: string): DesignDocument {
+  const bg = { type: 'solid' as const, color: '#FFFFFF' };
+  return {
+    id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title,
+    width,
+    height,
+    background: bg,
+    transparentBackground: false,
+    layers: [],
+    pages: [
+      {
+        id: 'page-1',
+        title: 'Page 1',
+        background: { ...bg },
+        transparentBackground: false,
+        layers: [],
+      },
+    ],
+    activePageIndex: 0,
+    updatedAt: Date.now(),
+  };
+}
+
 const TOOL_TABS: Array<{ id: StudioTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'templates', label: 'Templates', icon: LayoutTemplate },
   { id: 'text', label: 'Text', icon: Type },
@@ -242,7 +268,7 @@ export default function App() {
   const isFirstTimeLaunch = !initialSessionDocRef.current && !initialSessionUiRef.current;
 
   const [doc, setDoc] = useState<DesignDocument>(() =>
-    initialSessionDocRef.current ?? createDocFromTemplate(BUILTIN_TEMPLATES[0])
+    initialSessionDocRef.current ?? createBlankDoc(1080, 1080, 'Untitled Design')
   );
   const restoredUi =
     initialSessionUiRef.current && initialSessionUiRef.current.docId === doc.id
@@ -305,6 +331,11 @@ export default function App() {
   const [showExport, setShowExport] = useState<boolean>(() =>
     restoredUi ? !!restoredUi.showExport : false
   );
+  const [templateMetaModal, setTemplateMetaModal] = useState<
+    | { mode: 'create' }
+    | { mode: 'edit'; template: TemplatePreset }
+    | null
+  >(null);
   const [showPresentation, setShowPresentation] = useState<boolean>(false);
   const [slidePreviewRunId, setSlidePreviewRunId] = useState<number | null>(null);
   const [inspectorTabRequest, setInspectorTabRequest] = useState<
@@ -1476,34 +1507,72 @@ export default function App() {
     showToast('Inserted photo into frame');
   };
 
-  const handleUploadFiles = async (files: FileList) => {
-    for (const file of Array.from(files)) {
-      const lowerName = file.name.toLowerCase();
-      if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
-        const text = await file.text();
-        if (text.includes('<svg')) {
-          addSvgLayer(text, file.name.replace(/\.svg$/i, ''));
+  const handleUploadFiles = async (files: FileList | File[]) => {
+    const fileList = Array.from(files);
+    if (fileList.length === 0) return;
+
+    for (const file of fileList) {
+      const kind = inferAssetKind(file);
+      const baseTitle = file.name.replace(/\.[^.]+$/, '') || 'Uploaded Asset';
+
+      if (kind === 'svg') {
+        try {
+          const text = await file.text();
+          if (text.includes('<svg')) {
+            addSvgLayer(text, baseTitle);
+            showToast('SVG added to canvas');
+          } else {
+            showToast('Selected SVG file was invalid');
+          }
+        } catch {
+          showToast('Could not read SVG file');
         }
-      } else if (
-        file.type.startsWith('video/') ||
-        /\.(mp4|webm|mov|m4v|mkv)$/i.test(lowerName)
-      ) {
+      } else if (kind === 'video') {
         try {
           const payload = await probeAndStoreVideoFile(file);
-          addVideoLayer(payload, file.name.replace(/\.[^.]+$/, ''));
+          addVideoLayer(payload, baseTitle);
           showToast('Video added to canvas');
         } catch (err) {
           showToast(err instanceof Error ? err.message : 'Could not load video file');
         }
-      } else if (file.type.startsWith('image/')) {
-        const dataUrl = await fileToDataUrl(file);
-        const dims = await new Promise<{ w: number; h: number }>((resolve) => {
-          const img = new Image();
-          img.onload = () => resolve({ w: img.naturalWidth || 800, h: img.naturalHeight || 800 });
-          img.onerror = () => resolve({ w: 800, h: 800 });
-          img.src = dataUrl;
-        });
-        addImageLayer(dataUrl, dims.w, dims.h, file.name.replace(/\.[^.]+$/, ''));
+      } else if (kind === 'image') {
+        try {
+          const dataUrl = await fileToDataUrl(file);
+          const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () =>
+              resolve({ w: img.naturalWidth || 800, h: img.naturalHeight || 800 });
+            img.onerror = () => reject(new Error('decode_failed'));
+            img.src = dataUrl;
+          });
+          addImageLayer(dataUrl, dims.w, dims.h, baseTitle);
+          showToast('Image added to canvas');
+        } catch {
+          showToast(`Could not load "${file.name}"`);
+        }
+      } else {
+        // Android providers occasionally omit both MIME type and extension; probe SVG then image
+        try {
+          const headText = await file.slice(0, 4096).text();
+          if (headText.includes('<svg')) {
+            const fullText = await file.text();
+            addSvgLayer(fullText, baseTitle);
+            showToast('SVG added to canvas');
+            continue;
+          }
+          const dataUrl = await fileToDataUrl(file);
+          const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () =>
+              resolve({ w: img.naturalWidth || 800, h: img.naturalHeight || 800 });
+            img.onerror = () => reject(new Error('unsupported'));
+            img.src = dataUrl;
+          });
+          addImageLayer(dataUrl, dims.w, dims.h, baseTitle);
+          showToast('Image added to canvas');
+        } catch {
+          showToast(`Unsupported file: "${file.name || 'asset'}"`);
+        }
       }
     }
   };
@@ -1813,20 +1882,57 @@ export default function App() {
     [setSelectedLayerId, showToast]
   );
 
-  const handleSaveAsTemplate = async () => {
-    const tpl: TemplatePreset = {
-      id: `tpl-custom-${Date.now()}`,
-      title: doc.title || 'Custom Template',
-      category: 'Social',
-      width: doc.width,
-      height: doc.height,
-      background: JSON.parse(JSON.stringify(doc.background)),
-      layers: cloneTemplateLayers(doc.layers),
-      isCustom: true,
-    };
-    await saveCustomTemplate(tpl);
-    setCustomTemplates((prev) => [tpl, ...prev]);
-    showToast('Saved current design as offline template');
+  const existingTemplateTags = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const tpl of customTemplates) {
+      for (const raw of tpl.styleTags ?? []) {
+        const clean = raw.trim();
+        const key = clean.toLowerCase();
+        if (!clean || seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+      }
+    }
+    return out;
+  }, [customTemplates]);
+
+  const handleSaveAsTemplate = () => {
+    setTemplateMetaModal({ mode: 'create' });
+  };
+
+  const handleSaveTemplateMeta = async (values: TemplateMetaFormValues) => {
+    if (!templateMetaModal) return;
+    if (templateMetaModal.mode === 'create') {
+      const tpl: TemplatePreset = {
+        id: `tpl-custom-${Date.now()}`,
+        title: values.title,
+        description: values.description || undefined,
+        category: values.category,
+        styleTags: values.styleTags.length > 0 ? values.styleTags : undefined,
+        width: doc.width,
+        height: doc.height,
+        background: JSON.parse(JSON.stringify(doc.background)),
+        layers: cloneTemplateLayers(doc.layers),
+        isCustom: true,
+      };
+      await saveCustomTemplate(tpl);
+      setCustomTemplates((prev) => [tpl, ...prev]);
+      setTemplateMetaModal(null);
+      showToast('Saved current design as offline template');
+    } else {
+      const updated: TemplatePreset = {
+        ...templateMetaModal.template,
+        title: values.title,
+        description: values.description || undefined,
+        category: values.category,
+        styleTags: values.styleTags.length > 0 ? values.styleTags : undefined,
+      };
+      await saveCustomTemplate(updated);
+      setCustomTemplates((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      setTemplateMetaModal(null);
+      showToast('Updated template details');
+    }
   };
 
   const handleCopyStyle = useCallback(
@@ -3228,6 +3334,7 @@ export default function App() {
             customTemplates={customTemplates}
             onApplyTemplate={handleApplyTemplate}
             onSaveAsTemplate={handleSaveAsTemplate}
+            onEditCustomTemplate={(tpl) => setTemplateMetaModal({ mode: 'edit', template: tpl })}
             onApplyStyle={handleApplyStyle}
             onDeleteCustomTemplate={async (id) => {
               await deleteCustomTemplate(id);
@@ -3422,6 +3529,7 @@ export default function App() {
           onDeleteProject={handleDeleteProjectFromHome}
           onCreateBlank={handleCreateBlankFromHome}
           onApplyTemplate={handleApplyTemplateFromHome}
+          onEditCustomTemplate={(tpl) => setTemplateMetaModal({ mode: 'edit', template: tpl })}
           onDeleteCustomTemplate={async (id) => {
             await deleteCustomTemplate(id);
             setCustomTemplates((prev) => prev.filter((t) => t.id !== id));
@@ -4951,6 +5059,45 @@ export default function App() {
       )}
 
       <OfflineIndicator />
+
+      {templateMetaModal && (
+        <TemplateMetaModal
+          mode={templateMetaModal.mode}
+          initialTitle={
+            templateMetaModal.mode === 'create'
+              ? doc.title || 'Custom Template'
+              : templateMetaModal.template.title
+          }
+          initialDescription={
+            templateMetaModal.mode === 'edit' ? templateMetaModal.template.description ?? '' : ''
+          }
+          initialCategory={
+            templateMetaModal.mode === 'edit' ? templateMetaModal.template.category : 'Social'
+          }
+          initialTags={
+            templateMetaModal.mode === 'edit' ? templateMetaModal.template.styleTags ?? [] : []
+          }
+          existingTags={existingTemplateTags}
+          dimensionsLabel={
+            templateMetaModal.mode === 'create'
+              ? `${doc.width} × ${doc.height} px`
+              : `${templateMetaModal.template.width} × ${templateMetaModal.template.height} px`
+          }
+          onSave={handleSaveTemplateMeta}
+          onDelete={
+            templateMetaModal.mode === 'edit'
+              ? async () => {
+                  const idToDelete = templateMetaModal.template.id;
+                  await deleteCustomTemplate(idToDelete);
+                  setCustomTemplates((prev) => prev.filter((t) => t.id !== idToDelete));
+                  setTemplateMetaModal(null);
+                  showToast('Deleted saved template');
+                }
+              : undefined
+          }
+          onClose={() => setTemplateMetaModal(null)}
+        />
+      )}
 
       {toastMsg && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-medium shadow-lg pointer-events-none">

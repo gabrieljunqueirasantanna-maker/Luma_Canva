@@ -20,8 +20,30 @@ export interface SaveDocumentResult {
   provider?: string;
 }
 
+export interface PickedFileItem {
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  uri: string;
+}
+
+export interface PickFilesOptions {
+  /** Allow selecting multiple assets at once. Defaults to true. */
+  multiple?: boolean;
+  /** Optional MIME type filter list passed to Android EXTRA_MIME_TYPES. */
+  mimeTypes?: string[];
+}
+
+export interface PickFilesResult {
+  cancelled: boolean;
+  files: PickedFileItem[];
+}
+
 export interface DocumentSaverPlugin {
   saveFile(options: SaveDocumentOptions): Promise<SaveDocumentResult>;
+  pickFiles(options?: PickFilesOptions): Promise<PickFilesResult>;
+  deleteTempFiles(options: { paths: string[] }): Promise<void>;
 }
 
 export declare const DocumentSaver: DocumentSaverPlugin;

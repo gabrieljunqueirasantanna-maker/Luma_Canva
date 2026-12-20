@@ -11,8 +11,10 @@ import {
   EyeOff,
   Group,
   LineChart,
+  Loader2,
   Lock,
   Paintbrush,
+  Pencil,
   PieChart,
   Plus,
   QrCode,
@@ -50,7 +52,7 @@ import {
 } from '../data/attributions';
 import { AttributionModal } from './AttributionModal';
 import { DEFAULT_SWATCHES, paintFillToCss } from '../data/palettes';
-import { BUILTIN_TEMPLATES, CANVAS_SIZE_PRESETS } from '../data/templates';
+import { CANVAS_SIZE_PRESETS } from '../data/templates';
 import {
   OFFLINE_VECTOR_ASSETS,
   OFFLINE_VECTOR_CATEGORIES,
@@ -104,12 +106,18 @@ import { ColorPickerButton } from './StudioColorPickerModal';
 import { TemplatePreview } from './TemplatePreview';
 import { useBackHandler } from '../utils/backStack';
 import { colorsEqual } from '../utils/color';
+import {
+  ASSET_FILE_ACCEPT,
+  pickAssetsNative,
+  shouldUseNativeAssetPicker,
+} from '../utils/pickAssets';
 
 /* ---------------- TEMPLATES PANEL ---------------- */
 interface TemplatesPanelProps {
   customTemplates: TemplatePreset[];
   onApplyTemplate: (tpl: TemplatePreset) => void;
   onSaveAsTemplate: () => void;
+  onEditCustomTemplate?: (tpl: TemplatePreset) => void;
   onDeleteCustomTemplate: (id: string) => void;
   onApplyStyle?: (style: StudioStylePreset, shuffleSeed: number, applyFonts: boolean) => void;
 }
@@ -118,6 +126,7 @@ export const TemplatesPanel: React.FC<TemplatesPanelProps> = ({
   customTemplates,
   onApplyTemplate,
   onSaveAsTemplate,
+  onEditCustomTemplate,
   onDeleteCustomTemplate,
   onApplyStyle,
 }) => {
@@ -125,22 +134,62 @@ export const TemplatesPanel: React.FC<TemplatesPanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [quickStyleIdx, setQuickStyleIdx] = useState(0);
   const [quickSeed, setQuickSeed] = useState(0);
-  const cats = ['All', 'Activism', 'Social', 'Stories', 'Thumbnails', 'Posters', 'Slides', 'Cards', 'Saved'];
+  const longPressTimerRef = useRef<number | null>(null);
+  const pressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pressOpenedRef = useRef<boolean>(false);
+  const suppressClickRef = useRef<boolean>(false);
 
-  const all = [...customTemplates, ...BUILTIN_TEMPLATES];
+  const hasActivism = customTemplates.some((t) => Boolean(t.isActivism));
+  const cats = useMemo(
+    () => [
+      'All',
+      ...(hasActivism ? ['Activism'] : []),
+      'Social',
+      'Stories',
+      'Thumbnails',
+      'Posters',
+      'Slides',
+      'Cards',
+    ],
+    [hasActivism]
+  );
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    pressStartRef.current = null;
+  };
+
+  useEffect(() => clearLongPress, []);
+
+  const triggerEdit = (tpl: TemplatePreset) => {
+    if (!onEditCustomTemplate) return;
+    if (pressOpenedRef.current) return;
+    pressOpenedRef.current = true;
+    suppressClickRef.current = true;
+    clearLongPress();
+    try {
+      navigator.vibrate?.(18);
+    } catch {
+      // ignore vibration errors
+    }
+    onEditCustomTemplate(tpl);
+  };
+
   const categoryFiltered =
     cat === 'All'
-      ? all
-      : cat === 'Saved'
       ? customTemplates
       : cat === 'Activism'
-      ? all.filter((t) => Boolean(t.isActivism))
-      : all.filter((t) => t.category === cat);
+      ? customTemplates.filter((t) => Boolean(t.isActivism))
+      : customTemplates.filter((t) => t.category === cat);
   const q = searchQuery.trim().toLowerCase();
   const filtered = q
     ? categoryFiltered.filter(
         (t) =>
           t.title.toLowerCase().includes(q) ||
+          (t.description?.toLowerCase().includes(q) ?? false) ||
           t.category.toLowerCase().includes(q) ||
           t.styleTags?.some((tag) => tag.toLowerCase().includes(q))
       )
@@ -205,7 +254,7 @@ export const TemplatesPanel: React.FC<TemplatesPanelProps> = ({
 
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-slate-700 tabular-nums">
-          Templates ({filtered.length})
+          Saved Templates ({filtered.length})
         </span>
         <button
           type="button"
@@ -217,46 +266,61 @@ export const TemplatesPanel: React.FC<TemplatesPanelProps> = ({
         </button>
       </div>
 
-      <div className="relative">
-        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search templates..."
-          className="w-full h-9 pl-8 pr-8 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none text-xs text-slate-800 placeholder:text-slate-400"
-        />
-        {searchQuery && (
-          <button
-            type="button"
-            onClick={() => setSearchQuery('')}
-            aria-label="Clear template search"
-            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        )}
-      </div>
+      {customTemplates.length > 0 && (
+        <>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search saved templates..."
+              className="w-full h-9 pl-8 pr-8 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none text-xs text-slate-800 placeholder:text-slate-400"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear template search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
 
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-        {cats.map((c) => (
-          <button
-            key={c}
-            type="button"
-            onClick={() => setCat(c)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              cat === c
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            {c}
-          </button>
-        ))}
-      </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+            {cats.map((c) => (
+              <button
+                key={c}
+                type="button"
+                onClick={() => setCat(c)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  cat === c
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
 
       {filtered.length === 0 ? (
-        <p className="text-xs text-slate-500 py-6 text-center">No templates match this filter.</p>
+        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-7 text-center space-y-1.5">
+          <p className="text-xs font-medium text-slate-700">
+            {customTemplates.length === 0
+              ? 'No saved templates yet'
+              : 'No saved templates match this filter.'}
+          </p>
+          {customTemplates.length === 0 && (
+            <p className="text-[11px] text-slate-500">
+              Tap Save Current above to turn your own design into a reusable template.
+            </p>
+          )}
+        </div>
       ) : (
         <div className="columns-2 gap-2.5">
           {filtered.map((tpl) => (
@@ -266,9 +330,45 @@ export const TemplatesPanel: React.FC<TemplatesPanelProps> = ({
             >
               <button
                 type="button"
-                onClick={() => onApplyTemplate(tpl)}
-                className="w-full text-left block focus:outline-none"
-                title={`${tpl.title} (${tpl.width}×${tpl.height})`}
+                onPointerDown={(e) => {
+                  if (!onEditCustomTemplate || e.button !== 0) return;
+                  pressOpenedRef.current = false;
+                  suppressClickRef.current = false;
+                  pressStartRef.current = { x: e.clientX, y: e.clientY };
+                  if (longPressTimerRef.current !== null) {
+                    window.clearTimeout(longPressTimerRef.current);
+                  }
+                  longPressTimerRef.current = window.setTimeout(() => {
+                    triggerEdit(tpl);
+                  }, 420);
+                }}
+                onPointerMove={(e) => {
+                  if (!pressStartRef.current) return;
+                  const dx = e.clientX - pressStartRef.current.x;
+                  const dy = e.clientY - pressStartRef.current.y;
+                  if (Math.hypot(dx, dy) > 8) {
+                    clearLongPress();
+                  }
+                }}
+                onPointerUp={clearLongPress}
+                onPointerCancel={clearLongPress}
+                onPointerLeave={clearLongPress}
+                onContextMenu={(e) => {
+                  if (!onEditCustomTemplate) return;
+                  e.preventDefault();
+                  triggerEdit(tpl);
+                }}
+                onClick={(e) => {
+                  if (suppressClickRef.current) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    suppressClickRef.current = false;
+                    return;
+                  }
+                  onApplyTemplate(tpl);
+                }}
+                className="w-full text-left block focus:outline-none select-none"
+                title={`${tpl.title} (${tpl.width}×${tpl.height}) — Hold to edit info`}
               >
                 <div className="w-full bg-slate-100 overflow-hidden border-b border-slate-100">
                   <TemplatePreview
@@ -284,15 +384,36 @@ export const TemplatesPanel: React.FC<TemplatesPanelProps> = ({
                   <div className="text-[10px] text-slate-500 font-mono tabular-nums truncate mt-0.5">
                     {tpl.category} · {tpl.width}×{tpl.height}
                   </div>
+                  {tpl.description && (
+                    <p className="text-[10px] text-slate-600 line-clamp-2 mt-1 leading-snug">
+                      {tpl.description}
+                    </p>
+                  )}
+                  {tpl.styleTags && tpl.styleTags.length > 0 && (
+                    <div className="text-[10px] text-slate-500 line-clamp-1 mt-0.5">
+                      {tpl.styleTags.join(' · ')}
+                    </div>
+                  )}
                 </div>
               </button>
               {tpl.isCustom && (
-                <div className="px-2 pb-1.5 flex justify-end">
+                <div className="px-2 pb-1.5 flex items-center justify-end gap-0.5">
+                  {onEditCustomTemplate && (
+                    <button
+                      type="button"
+                      onClick={() => onEditCustomTemplate(tpl)}
+                      className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50"
+                      aria-label={`Edit saved template ${tpl.title}`}
+                      title="Edit name, description & tags"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onDeleteCustomTemplate(tpl.id)}
-                    className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50"
-                    aria-label="Delete saved template"
+                    className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50"
+                    aria-label={`Delete saved template ${tpl.title}`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -725,7 +846,7 @@ interface AssetsPanelProps {
   onAddShape: (kind: ShapeKind) => void;
   onAddSvg: (svgMarkup: string, title: string, clipartAnim?: ClipartAnimationSpec) => void;
   onAddImage: (dataUrl: string, width: number, height: number, title: string) => void;
-  onUploadFiles: (files: FileList) => void;
+  onUploadFiles: (files: FileList | File[]) => void | Promise<void>;
   onAddFrame: (preset: FramePresetDefinition) => void;
   onAddChart: (kind: ChartKind) => void;
 }
@@ -760,7 +881,40 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [insertingId, setInsertingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isPickingUpload, setIsPickingUpload] = useState(false);
+  const [isDragOverUpload, setIsDragOverUpload] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleTriggerUpload = async () => {
+    if (isPickingUpload) return;
+    setUploadError(null);
+    if (shouldUseNativeAssetPicker()) {
+      setIsPickingUpload(true);
+      try {
+        const picked = await pickAssetsNative();
+        if (picked.status === 'picked') {
+          try {
+            await onUploadFiles(picked.files);
+          } finally {
+            await picked.cleanup();
+          }
+          return;
+        }
+        if (picked.status === 'cancelled') {
+          return;
+        }
+        if (picked.status === 'error') {
+          setUploadError(picked.message);
+          return;
+        }
+        // 'unavailable' falls through to standard file input below
+      } finally {
+        setIsPickingUpload(false);
+      }
+    }
+    fileInputRef.current?.click();
+  };
 
   // Built-in 3,450+ full multi-vector illustrations + simple vectors
   const [offlineAssets, setOfflineAssets] = useState<OfflineVectorAsset[]>(OFFLINE_VECTOR_ASSETS);
@@ -939,7 +1093,116 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
 
   return (
     <div className="space-y-3">
-      {/* Always-Visible Sticky Top Search Bar */}
+      {/* First & primary option: Upload Your Own Asset */}
+      <button
+        type="button"
+        onClick={handleTriggerUpload}
+        disabled={isPickingUpload}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setIsDragOverUpload(true);
+        }}
+        onDragLeave={() => setIsDragOverUpload(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragOverUpload(false);
+          if (e.dataTransfer.files?.length) {
+            void onUploadFiles(e.dataTransfer.files);
+          }
+        }}
+        className={`w-full min-h-[64px] px-3.5 py-3 rounded-2xl border-2 text-left flex items-center gap-3 transition-colors disabled:opacity-70 ${
+          isDragOverUpload
+            ? 'border-blue-600 bg-blue-100 text-blue-950'
+            : 'border-blue-600 bg-blue-600 hover:bg-blue-700 text-white shadow-xs'
+        }`}
+      >
+        <div
+          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+            isDragOverUpload ? 'bg-blue-600 text-white' : 'bg-white/20 text-white'
+          }`}
+        >
+          {isPickingUpload ? (
+            <Loader2 className="w-5 h-5 animate-spin" />
+          ) : (
+            <Upload className="w-5 h-5" />
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-bold leading-tight truncate">
+            {isPickingUpload ? 'Opening file picker...' : 'Upload Your Own Asset'}
+          </div>
+          <div
+            className={`text-[11px] leading-snug mt-0.5 truncate ${
+              isDragOverUpload ? 'text-blue-800' : 'text-blue-100'
+            }`}
+          >
+            Images, SVGs, or videos from your device
+          </div>
+        </div>
+      </button>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept={ASSET_FILE_ACCEPT}
+        multiple
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void onUploadFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+        className="sr-only"
+        aria-label="Upload your own image, SVG, or video asset"
+      />
+      {uploadError && (
+        <div className="flex items-start justify-between gap-2 px-3 py-2 rounded-xl border border-red-200 bg-red-50 text-xs text-red-700">
+          <span className="leading-snug">{uploadError}</span>
+          <button
+            type="button"
+            onClick={() => setUploadError(null)}
+            aria-label="Dismiss upload error"
+            className="p-0.5 rounded text-red-500 hover:bg-red-100 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Secondary Generators Row */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            setShowTextureLab((v) => !v);
+            setShowQrForm(false);
+          }}
+          className={`min-h-[42px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 ${
+            showTextureLab
+              ? 'border-pink-600 bg-pink-50 text-pink-700'
+              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Spray Lab</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setShowQrForm((v) => !v);
+            setShowTextureLab(false);
+          }}
+          className={`min-h-[42px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 ${
+            showQrForm
+              ? 'border-blue-600 bg-blue-50 text-blue-700'
+              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+          }`}
+        >
+          <QrCode className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">QR Code</span>
+        </button>
+      </div>
+
+      {/* Sticky Library Search Bar */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -947,7 +1210,7 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
             runOnlineSearch();
           }
         }}
-        className="sticky -top-4 z-10 -mx-4 -mt-4 px-4 pt-4 pb-2.5 bg-white/95 backdrop-blur-xs border-b border-slate-100 flex items-center gap-1.5"
+        className="sticky -top-4 z-10 -mx-4 px-4 py-2 bg-white/95 backdrop-blur-xs border-b border-slate-100 flex items-center gap-1.5"
       >
         <div className="relative flex-1 min-w-0">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -998,59 +1261,6 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
           </button>
         )}
       </form>
-
-      <div className="grid grid-cols-3 gap-1.5">
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          title="Upload Image, SVG, or Video"
-          className="min-h-[42px] px-2 rounded-xl border border-dashed border-blue-400 bg-blue-50/50 hover:bg-blue-50 text-blue-700 text-[11px] font-semibold flex items-center justify-center gap-1"
-        >
-          <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Upload Media</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setShowTextureLab((v) => !v);
-            setShowQrForm(false);
-          }}
-          className={`min-h-[42px] px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 ${
-            showTextureLab
-              ? 'border-pink-600 bg-pink-50 text-pink-700'
-              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
-          }`}
-        >
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Spray Lab</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setShowQrForm((v) => !v);
-            setShowTextureLab(false);
-          }}
-          className={`min-h-[42px] px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 ${
-            showQrForm
-              ? 'border-blue-600 bg-blue-50 text-blue-700'
-              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
-          }`}
-        >
-          <QrCode className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">QR Code</span>
-        </button>
-      </div>
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*,video/*,.svg"
-        multiple
-        onChange={(e) => {
-          if (e.target.files?.length) onUploadFiles(e.target.files);
-          e.target.value = '';
-        }}
-        className="hidden"
-      />
 
       {showTextureLab && (
         <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">

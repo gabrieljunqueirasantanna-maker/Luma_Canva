@@ -6,6 +6,14 @@ import { FileSharer } from '@capgo/capacitor-file-sharer';
 export type ExportAction = 'save' | 'share';
 export type AndroidSaveFolder = 'downloads' | 'documents' | 'pictures' | 'movies';
 
+interface PickedNativeFile {
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  uri: string;
+}
+
 interface DocumentSaverNative {
   saveFile(options: {
     path: string;
@@ -19,9 +27,17 @@ interface DocumentSaverNative {
     displayName?: string;
     locationLabel?: string;
   }>;
+  pickFiles(options?: {
+    multiple?: boolean;
+    mimeTypes?: string[];
+  }): Promise<{
+    cancelled: boolean;
+    files: PickedNativeFile[];
+  }>;
+  deleteTempFiles(options: { paths: string[] }): Promise<void>;
 }
 
-const DocumentSaver = registerPlugin<DocumentSaverNative>('DocumentSaver');
+export const DocumentSaver = registerPlugin<DocumentSaverNative>('DocumentSaver');
 
 export interface ExportFileParams {
   data: Blob | string;

@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { FolderOpen, Plus, Trash2, Upload, X } from 'lucide-react';
-import { BUILTIN_TEMPLATES, CANVAS_SIZE_PRESETS } from '../data/templates';
+import { CANVAS_SIZE_PRESETS } from '../data/templates';
 import { DesignDocument, TemplatePreset } from '../types/studio';
 
 interface ProjectsHubModalProps {
@@ -20,7 +20,7 @@ export const ProjectsHubModal: React.FC<ProjectsHubModalProps> = ({
   onSelectProject,
   onDeleteProject,
   onCreateBlank,
-  onApplyTemplate,
+  onApplyTemplate: _onApplyTemplate,
   onImportProjectJson,
   onClose,
 }) => {
@@ -204,29 +204,6 @@ export const ProjectsHubModal: React.FC<ProjectsHubModalProps> = ({
                 ))}
               </div>
             )}
-          </section>
-
-          {/* Featured Offline Templates */}
-          <section className="space-y-3">
-            <h3 className="text-xs font-semibold text-slate-700">Quick-Start Templates</h3>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {BUILTIN_TEMPLATES.slice(0, 6).map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() => {
-                    onApplyTemplate(tpl);
-                    onClose();
-                  }}
-                  className="p-3 rounded-xl border border-slate-200 hover:border-blue-600 text-left bg-slate-50/70 transition-colors"
-                >
-                  <div className="text-xs font-semibold text-slate-900 truncate">{tpl.title}</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {tpl.category} · <span className="font-mono">{tpl.width}×{tpl.height}</span>
-                  </div>
-                </button>
-              ))}
-            </div>
           </section>
         </div>
       </div>

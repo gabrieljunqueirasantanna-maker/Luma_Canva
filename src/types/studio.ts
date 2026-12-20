@@ -642,6 +642,7 @@ export interface DesignDocument {
 export interface TemplatePreset {
   id: string;
   title: string;
+  description?: string;
   category: 'Social' | 'Stories' | 'Thumbnails' | 'Posters' | 'Slides' | 'Cards';
   width: number;
   height: number;

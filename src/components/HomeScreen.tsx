@@ -1,10 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   ArrowRight,
   Copy,
   FolderOpen,
   Layers,
+  Pencil,
   Plus,
   Search,
   SlidersHorizontal,
@@ -12,7 +13,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { BUILTIN_TEMPLATES, CANVAS_SIZE_PRESETS } from '../data/templates';
+import { CANVAS_SIZE_PRESETS } from '../data/templates';
 import { DesignDocument, TemplatePreset } from '../types/studio';
 import { PWAInstallButton } from './PWAControls';
 import { DocumentPreview, TemplatePreview } from './TemplatePreview';
@@ -28,6 +29,7 @@ interface HomeScreenProps {
   onDeleteProject: (id: string) => void;
   onCreateBlank: (width: number, height: number, title: string) => void;
   onApplyTemplate: (tpl: TemplatePreset) => void;
+  onEditCustomTemplate?: (tpl: TemplatePreset) => void;
   onDeleteCustomTemplate: (id: string) => void;
   onImportProjectJson: (doc: DesignDocument) => void;
   onOpenOnboarding?: () => void;
@@ -75,6 +77,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onDeleteProject,
   onCreateBlank,
   onApplyTemplate,
+  onEditCustomTemplate,
   onDeleteCustomTemplate,
   onImportProjectJson,
   onOpenOnboarding,
@@ -85,18 +88,49 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [customW, setCustomW] = useState(1080);
   const [customH, setCustomH] = useState(1080);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const pressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pressOpenedRef = useRef<boolean>(false);
+  const suppressClickRef = useRef<boolean>(false);
 
-  const templateCategories = [
-    'All',
-    'Activism',
-    'Social',
-    'Stories',
-    'Thumbnails',
-    'Posters',
-    'Slides',
-    'Cards',
-    'Saved',
-  ];
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    pressStartRef.current = null;
+  };
+
+  useEffect(() => clearLongPress, []);
+
+  const triggerEditTemplate = (tpl: TemplatePreset) => {
+    if (!onEditCustomTemplate) return;
+    if (pressOpenedRef.current) return;
+    pressOpenedRef.current = true;
+    suppressClickRef.current = true;
+    clearLongPress();
+    try {
+      navigator.vibrate?.(18);
+    } catch {
+      // ignore vibration errors
+    }
+    onEditCustomTemplate(tpl);
+  };
+
+  const hasActivism = customTemplates.some((t) => Boolean(t.isActivism));
+  const templateCategories = useMemo(
+    () => [
+      'All',
+      ...(hasActivism ? ['Activism'] : []),
+      'Social',
+      'Stories',
+      'Thumbnails',
+      'Posters',
+      'Slides',
+      'Cards',
+    ],
+    [hasActivism]
+  );
 
   const q = searchQuery.trim().toLowerCase();
 
@@ -107,20 +141,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   }, [projects, q]);
 
   const filteredTemplates = useMemo(() => {
-    const all = [...customTemplates, ...BUILTIN_TEMPLATES];
     const byCat =
       templateCat === 'All'
-        ? all
-        : templateCat === 'Saved'
         ? customTemplates
         : templateCat === 'Activism'
-        ? all.filter((t) => Boolean(t.isActivism))
-        : all.filter((t) => t.category === templateCat);
+        ? customTemplates.filter((t) => Boolean(t.isActivism))
+        : customTemplates.filter((t) => t.category === templateCat);
 
     if (!q) return byCat;
     return byCat.filter(
       (t) =>
         t.title.toLowerCase().includes(q) ||
+        (t.description?.toLowerCase().includes(q) ?? false) ||
         t.category.toLowerCase().includes(q) ||
         t.styleTags?.some((tag) => tag.toLowerCase().includes(q))
     );
@@ -166,7 +198,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search my projects & templates..."
+                placeholder={
+                  customTemplates.length > 0
+                    ? 'Search my projects & saved templates...'
+                    : 'Search my projects...'
+                }
                 className="w-full h-9 pl-9 pr-8 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none text-xs text-slate-800 placeholder:text-slate-400"
               />
               {searchQuery && (
@@ -230,7 +266,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search my projects & templates..."
+              placeholder={
+                customTemplates.length > 0
+                  ? 'Search my projects & saved templates...'
+                  : 'Search my projects...'
+              }
               className="w-full h-9 pl-8 pr-8 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none text-xs text-slate-800 placeholder:text-slate-400"
             />
             {searchQuery && (
@@ -258,7 +298,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   What will you design today?
                 </h1>
                 <p className="text-xs sm:text-sm text-blue-100 mt-1">
-                  Start with a preset canvas size, open a project, or customize an offline template.
+                  Start with a preset canvas size or open one of your saved projects.
                 </p>
               </div>
               <button
@@ -385,8 +425,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </p>
                 <p className="text-xs text-slate-500">
                   {q
-                    ? 'Try clearing your search or pick a template below.'
-                    : 'Start from a blank canvas above or tap any template below to open the studio.'}
+                    ? 'Try clearing your search or create a blank canvas above.'
+                    : 'Start from a blank canvas above to open the studio.'}
                 </p>
                 {!q && (
                   <button
@@ -465,17 +505,21 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             )}
           </section>
 
-          {/* Templates Gallery Section */}
+          {/* Saved User Templates Gallery Section (only shown when the user has saved templates) */}
+          {customTemplates.length > 0 && (
           <section className="space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="font-display text-base sm:text-lg font-bold text-slate-900">
-                  Templates
+                  Saved Templates
                 </h2>
                 <span className="text-xs font-mono tabular-nums text-slate-500">
                   ({filteredTemplates.length})
                 </span>
               </div>
+              {onEditCustomTemplate && (
+                <span className="text-[11px] text-slate-400">Hold to edit</span>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
@@ -508,9 +552,45 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   >
                     <button
                       type="button"
-                      onClick={() => onApplyTemplate(tpl)}
-                      className="w-full text-left block focus:outline-none"
-                      title={`${tpl.title} (${tpl.width}×${tpl.height})`}
+                      onPointerDown={(e) => {
+                        if (!onEditCustomTemplate || e.button !== 0) return;
+                        pressOpenedRef.current = false;
+                        suppressClickRef.current = false;
+                        pressStartRef.current = { x: e.clientX, y: e.clientY };
+                        if (longPressTimerRef.current !== null) {
+                          window.clearTimeout(longPressTimerRef.current);
+                        }
+                        longPressTimerRef.current = window.setTimeout(() => {
+                          triggerEditTemplate(tpl);
+                        }, 420);
+                      }}
+                      onPointerMove={(e) => {
+                        if (!pressStartRef.current) return;
+                        const dx = e.clientX - pressStartRef.current.x;
+                        const dy = e.clientY - pressStartRef.current.y;
+                        if (Math.hypot(dx, dy) > 8) {
+                          clearLongPress();
+                        }
+                      }}
+                      onPointerUp={clearLongPress}
+                      onPointerCancel={clearLongPress}
+                      onPointerLeave={clearLongPress}
+                      onContextMenu={(e) => {
+                        if (!onEditCustomTemplate) return;
+                        e.preventDefault();
+                        triggerEditTemplate(tpl);
+                      }}
+                      onClick={(e) => {
+                        if (suppressClickRef.current) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          suppressClickRef.current = false;
+                          return;
+                        }
+                        onApplyTemplate(tpl);
+                      }}
+                      className="w-full text-left block focus:outline-none select-none"
+                      title={`${tpl.title} (${tpl.width}×${tpl.height}) — Hold to edit info`}
                     >
                       <div className="w-full bg-slate-100 overflow-hidden border-b border-slate-100">
                         <TemplatePreview
@@ -526,10 +606,31 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate mt-0.5">
                           {tpl.category} · {tpl.width}×{tpl.height}
                         </div>
+                        {tpl.description && (
+                          <p className="text-[11px] text-slate-600 line-clamp-2 mt-1 leading-snug">
+                            {tpl.description}
+                          </p>
+                        )}
+                        {tpl.styleTags && tpl.styleTags.length > 0 && (
+                          <div className="text-[10px] text-slate-500 line-clamp-1 mt-1">
+                            {tpl.styleTags.join(' · ')}
+                          </div>
+                        )}
                       </div>
                     </button>
                     {tpl.isCustom && (
-                      <div className="px-2.5 pb-2 flex justify-end">
+                      <div className="px-2.5 pb-2 flex items-center justify-end gap-0.5">
+                        {onEditCustomTemplate && (
+                          <button
+                            type="button"
+                            onClick={() => onEditCustomTemplate(tpl)}
+                            className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50"
+                            aria-label={`Edit saved template ${tpl.title}`}
+                            title="Edit name, description & tags"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onDeleteCustomTemplate(tpl.id)}
@@ -545,6 +646,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </div>
             )}
           </section>
+          )}
 
           {onOpenOnboarding && (
             <footer className="pt-4 border-t border-slate-200/80 flex items-center justify-between gap-4 text-xs text-slate-500">

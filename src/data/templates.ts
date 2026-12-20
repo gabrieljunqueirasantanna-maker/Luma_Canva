@@ -1,8 +1,6 @@
 import { LayerItem, TemplatePreset } from '../types/studio';
 import { fitTextLayerHeight } from '../engine/canvasRenderer';
 import { cloneLayerWithFreshIds } from '../engine/groupUtils';
-import { ACTIVISM_TEMPLATES } from './templatesActivism';
-import { CREATIVE_TEMPLATES } from './templatesCreative';
 
 export interface CanvasSizePreset {
   id: string;
@@ -21,10 +19,7 @@ export const CANVAS_SIZE_PRESETS: CanvasSizePreset[] = [
   { id: 'card', label: 'Business Card', width: 1050, height: 600, category: 'Cards' },
 ];
 
-export const BUILTIN_TEMPLATES: TemplatePreset[] = [
-  ...ACTIVISM_TEMPLATES,
-  ...CREATIVE_TEMPLATES,
-];
+export const BUILTIN_TEMPLATES: TemplatePreset[] = [];
 
 function normalizeClonedLayer(layer: LayerItem): LayerItem {
   if (layer.type === 'text') {
